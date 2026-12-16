@@ -8,7 +8,8 @@
     "build": "vite build",
     "lint": "eslint .",
     "preview": "vite preview",
-    "typecheck": "tsc --noEmit -p tsconfig.app.json"
+    "typecheck": "tsc --noEmit -p tsconfig.app.json",
+    "sync:agent": "node -e \"const fs=require('fs');fs.cpSync('src/agent','supabase/functions/api/agent',{recursive:true});for(const f of ['incidentAgent.test.ts','index.ts'])fs.rmSync('supabase/functions/api/agent/'+f,{force:true});for(const f of ['coldtrace.test.ts'])fs.rmSync('supabase/functions/api/agent/adapters/'+f,{force:true});console.log('Agent modules synced to supabase/functions/api/agent')\""
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.57.4",

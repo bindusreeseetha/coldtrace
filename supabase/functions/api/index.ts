@@ -1,4 +1,7 @@
 import { createClient } from "npm:@supabase/supabase-js@2.57.4";
+import { analyzeColdtrace } from "./agent/adapters/analyzeColdtrace";
+import { mapAnomalyType } from "./agent/adapters/coldtrace";
+import type { HistoricalExperience } from "./agent/types";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -186,38 +189,109 @@ Deno.serve(async (req: Request) => {
         results.push({ equipment: eq.code, reading });
       }
 
-      // Anomaly detection + incident pipeline (server-side, deduplicated per equipment).
-      const pipeline = [];
+      // ---- Equipment status + vibration watch (the agent does not analyse vibration yet) ----
+      const pipeline: Array<Record<string, unknown>> = [];
+      const vibrationAlerts = new Map<string, { severity: string; description: string }>();
       for (const eq of equipment) {
         const reading = results.find((r) => r.equipment === eq.code)!.reading;
-        let anomaly: { type: string; severity: string; description: string } | null = null;
-
-        if (reading.temperature >= eq.critical_threshold) {
-          anomaly = { type: "high_temperature", severity: "critical", description: `Temperature ${reading.temperature}°C crossed the critical threshold (${eq.critical_threshold}°C).` };
-        } else if (reading.temperature >= eq.warning_threshold) {
-          anomaly = { type: "high_temperature", severity: "warning", description: `Temperature ${reading.temperature}°C crossed the warning threshold (${eq.warning_threshold}°C).` };
-        } else if (reading.vibration >= 2.0) {
-          anomaly = { type: "abnormal_vibration", severity: reading.vibration >= 3.0 ? "critical" : "warning", description: `Abnormal vibration detected at ${reading.vibration} mm/s.` };
-        } else if (reading.compressor_state === "stopped") {
-          anomaly = { type: "compressor_failure", severity: "critical", description: "Compressor stopped unexpectedly." };
+        let status: string = reading.scenario === "normal" ? "normal" : "warning";
+        if (reading.temperature >= eq.critical_threshold || reading.compressor_state === "stopped") status = "critical";
+        if (reading.vibration >= 2.0) {
+          status = reading.vibration >= 3.0 ? "critical" : "warning";
+          vibrationAlerts.set(eq.id, {
+            severity: reading.vibration >= 3.0 ? "critical" : "warning",
+            description: `Abnormal vibration detected at ${reading.vibration} mm/s.`,
+          });
         }
-
-        // Update equipment status
-        const status = anomaly ? anomaly.severity : reading.scenario === "normal" ? "normal" : "warning";
         await supabase.from("equipment").update({ status }).eq("id", eq.id);
+      }
 
-        if (!anomaly) continue;
+      // ---- AI agent analysis: analyzeColdtrace runs exactly once per tick batch ----
+      const { data: recentRows, error: recentErr } = await supabase
+        .from("readings")
+        .select("equipment_id, temperature, compressor_state, recorded_at, vibration, power_kw")
+        .order("recorded_at", { ascending: false })
+        .limit(equipment.length * 12);
+      if (recentErr) throw recentErr;
+      const readingRows = (recentRows ?? []).slice().reverse().map((r: any) => ({
+        equipment_id: r.equipment_id,
+        temperature: Number(r.temperature),
+        compressor_state: r.compressor_state,
+        recorded_at: r.recorded_at,
+        vibration: r.vibration === null || r.vibration === undefined ? undefined : Number(r.vibration),
+        power_kw: r.power_kw === null || r.power_kw === undefined ? undefined : Number(r.power_kw),
+      }));
+
+      // Demo-mode memory recall: retained outcomes from our own records seed the agent's experience lookup.
+      const { data: retainEvents } = await supabase
+        .from("memory_events")
+        .select("*, incidents(code, description, anomaly_type), maintenance_records(action_performed, status, outcome, notes, performed_at)")
+        .eq("event_type", "retain");
+      const agentWarningType: Record<string, "temperature_above_threshold" | "compressor_abnormal"> = {
+        high_temperature: "temperature_above_threshold",
+        compressor_failure: "compressor_abnormal",
+      };
+      const experiences: HistoricalExperience[] = (retainEvents ?? [])
+        .filter((e: any) => e.maintenance_records && e.incidents && agentWarningType[e.incidents.anomaly_type])
+        .map((e: any) => ({
+          id: e.id as string,
+          incidentSummary: `${e.incidents.code}: ${e.incidents.description}`,
+          warningTypes: [agentWarningType[e.incidents.anomaly_type]],
+          intervention: {
+            action: e.maintenance_records.action_performed as string,
+            outcome: (e.maintenance_records.status === "verified_successful"
+              ? "resolved"
+              : e.maintenance_records.status === "failed"
+                ? "failed"
+                : "partially_resolved") as "resolved" | "failed" | "partially_resolved",
+            notes: (e.maintenance_records.notes ?? undefined) as string | undefined,
+          },
+          similarity: 1,
+          recordedAt: e.maintenance_records.performed_at ?? e.created_at,
+        }));
+
+      const analysis = await analyzeColdtrace({
+        readingRows,
+        equipment: equipment.map((eq: any) => ({
+          id: eq.id,
+          code: eq.code,
+          warning_threshold: Number(eq.warning_threshold),
+          critical_threshold: Number(eq.critical_threshold),
+        })),
+        experiences,
+      });
+
+      // Surface inputs the agent does not support (vibration, power, unmapped warning types).
+      for (const note of analysis.unsupportedInputs) {
+        await logAudit("system", "agent_unsupported_input", "readings", undefined, { note });
+      }
+
+      // ---- Persist agent incidents (deduplicated per equipment + anomaly type) ----
+      const insertForIndex = new Map<number, (typeof analysis.incidentInserts)[number]>();
+      let mappedPointer = 0;
+      analysis.analysis.incidents.forEach((entry, idx) => {
+        const hasMappedWarning = entry.incident.warnings.some((w) => mapAnomalyType(w.type) !== null);
+        if (hasMappedWarning) insertForIndex.set(idx, analysis.incidentInserts[mappedPointer++]);
+      });
+
+      const incidentIdByIndex: (string | null)[] = analysis.analysis.incidents.map(() => null);
+      for (let idx = 0; idx < analysis.analysis.incidents.length; idx++) {
+        const entry = analysis.analysis.incidents[idx];
+        const insert = insertForIndex.get(idx);
+        const eq = equipment.find((e: any) => e.id === entry.incident.equipmentId);
+        if (!insert || !eq) continue;
 
         // Deduplication: skip if an open (non-resolved) incident already exists for this equipment + anomaly type.
         const { data: dupes } = await supabase
           .from("incidents")
           .select("id, code")
           .eq("equipment_id", eq.id)
-          .eq("anomaly_type", anomaly.type)
+          .eq("anomaly_type", insert.anomaly_type)
           .neq("status", "resolved")
           .limit(1);
         if (dupes && dupes.length > 0) {
-          pipeline.push({ equipment: eq.code, anomaly: anomaly.type, incident: dupes[0].code, action: "deduplicated" });
+          incidentIdByIndex[idx] = dupes[0].id;
+          pipeline.push({ equipment: eq.code, anomaly: insert.anomaly_type, incident: dupes[0].code, action: "deduplicated" });
           continue;
         }
 
@@ -226,72 +300,102 @@ Deno.serve(async (req: Request) => {
           code,
           equipment_id: eq.id,
           facility_id: eq.facility_id,
-          anomaly_type: anomaly.type,
-          severity: anomaly.severity,
-          description: anomaly.description,
+          anomaly_type: insert.anomaly_type,
+          severity: insert.severity,
+          description: insert.description,
           suspected_cause: "Pending investigation with AI memory recall",
-          trigger_readings: reading,
+          trigger_readings: insert.trigger_readings,
           status: "open",
         }).select().single();
         if (iErr) throw iErr;
+        incidentIdByIndex[idx] = incident.id;
 
-        await addEvent(incident.id, "anomaly_detected", `First abnormal reading: temperature ${reading.temperature}°C, vibration ${reading.vibration} mm/s, compressor ${reading.compressor_state}.`);
-        await addEvent(incident.id, "threshold_crossed", anomaly.description);
-        await addEvent(incident.id, "incident_created", `Incident ${code} created from continuous abnormal readings.`);
+        await addEvent(incident.id, "anomaly_detected", entry.incident.warnings.map((w) => w.description).join(" "));
+        await addEvent(incident.id, "incident_created", `Incident ${code} created by AI agent analysis.`);
+        await logAudit("system", "incident_created", "incidents", incident.id, { anomaly: insert.anomaly_type, severity: insert.severity, source: "agent" });
+        pipeline.push({ equipment: eq.code, anomaly: insert.anomaly_type, incident: code, action: "created_by_agent" });
+      }
 
-        // ---- Memory recall (demo mode: query our own retained history) ----
-        const { data: pastEvents } = await supabase
-          .from("memory_events")
-          .select("*, incidents(code, description, suspected_cause), maintenance_records(action_performed, technician, status, outcome, notes)")
-          .eq("event_type", "retain")
-          .eq("equipment_id", eq.id);
-        await addEvent(incident.id, "memory_search", `Historical memory search initiated for equipment ${eq.code}. Retrieved ${(pastEvents ?? []).length} retained memory record(s). [DEMO MODE]`);
+      // ---- Vibration incidents: explicitly outside agent scope, flagged for human review ----
+      for (const [equipmentId, alert] of vibrationAlerts) {
+        const eq = equipment.find((e: any) => e.id === equipmentId)!;
+        const { data: dupes } = await supabase
+          .from("incidents")
+          .select("id, code")
+          .eq("equipment_id", equipmentId)
+          .eq("anomaly_type", "abnormal_vibration")
+          .neq("status", "resolved")
+          .limit(1);
+        if (dupes && dupes.length > 0) continue;
+        const code = `INC-${Date.now().toString(36).toUpperCase().slice(-6)}-${eq.code.split("-")[1]}`;
+        const { data: incident, error: iErr } = await supabase.from("incidents").insert({
+          code,
+          equipment_id: equipmentId,
+          facility_id: eq.facility_id,
+          anomaly_type: "abnormal_vibration",
+          severity: alert.severity,
+          description: alert.description,
+          suspected_cause: "Pending investigation with AI memory recall",
+          trigger_readings: results.find((r) => r.equipment === eq.code)!.reading,
+          status: "open",
+        }).select().single();
+        if (iErr) throw iErr;
+        await addEvent(incident.id, "anomaly_detected", alert.description);
+        await addEvent(incident.id, "incident_created", `Incident ${code} created from vibration monitoring (outside AI agent scope, flagged for human review).`);
+        pipeline.push({ equipment: eq.code, anomaly: "abnormal_vibration", incident: code, action: "created" });
+      }
 
-        // ---- Recommendation generation based on retrieved experience ----
-        const successful = (pastEvents ?? []).filter((e: any) => e.maintenance_records?.status === "verified_successful");
-        const failed = (pastEvents ?? []).filter((e: any) => e.maintenance_records?.status === "failed");
-        let action: string, reasoning: string, risk: string;
-        if (successful.length > 0) {
-          action = `Perform ${successful[0].maintenance_records.action_performed.toLowerCase()} (as in historical case ${successful[0].incidents.code})`;
-          reasoning = `Historical incident ${successful[0].incidents.code} showed similar warning signs and was successfully resolved through ${successful[0].maintenance_records.action_performed.toLowerCase()}. Verification readings confirmed recovery.`;
-          risk = "Low risk: previously verified successful intervention for a similar pattern.";
-        } else if (failed.length > 0) {
-          action = "Escalate for full diagnostic inspection before repeating any prior intervention";
-          reasoning = `Historical incident ${failed[0].incidents.code} shows that ${failed[0].maintenance_records.action_performed.toLowerCase()} did NOT resolve similar symptoms. Actual root cause was ${failed[0].maintenance_records.notes?.match(/root cause was (.*?)(\.|$)/i)?.[1] ?? "different from the initial diagnosis"}. Repeating the failed intervention without inspection is not advised.`;
-          risk = "Elevated risk: previous intervention failed for this pattern; deeper root-cause inspection required.";
-        } else {
-          action = "Schedule standard diagnostic inspection of the affected system";
-          reasoning = "No direct historical match in retained memory; recommend a general diagnostic inspection and monitoring.";
-          risk = "Moderate risk: limited historical evidence available.";
+      // ---- Persist agent recommendations (pending_review; approval never re-runs the agent) ----
+      const recCounter = new Map<number, number>();
+      for (const rec of analysis.recommendationInserts) {
+        const incidentId = incidentIdByIndex[rec.incident_index];
+        if (!incidentId) continue;
+        const entry = analysis.analysis.incidents[rec.incident_index];
+        const eq = equipment.find((e: any) => e.id === entry.incident.equipmentId);
+
+        const { data: existingRecs } = await supabase.from("recommendations").select("id").eq("incident_id", incidentId).limit(1);
+        if (existingRecs && existingRecs.length > 0) {
+          pipeline.push({ incident: incidentId, action: "recommendation_deduplicated" });
+          continue;
         }
 
-        const recCode = `REC-${Date.now().toString(36).toUpperCase().slice(-6)}-${eq.code.split("-")[1]}`;
-        const { data: rec, error: recErr } = await supabase.from("recommendations").insert({
+        const n = recCounter.get(rec.incident_index) ?? 0;
+        recCounter.set(rec.incident_index, n + 1);
+        const agentRec = entry.recommendations[n];
+        const risk = agentRec
+          ? `Agent confidence ${(agentRec.confidence * 100).toFixed(0)}%, basis: ${agentRec.basis}. ${agentRec.uncertaintyNotes.join(" ")}`.trim()
+          : "Generated by AI agent analysis; human approval required.";
+
+        const recCode = `REC-${Date.now().toString(36).toUpperCase().slice(-6)}-${eq ? eq.code.split("-")[1] : "X"}`;
+        const { data: savedRec, error: recErr } = await supabase.from("recommendations").insert({
           code: recCode,
-          incident_id: incident.id,
-          equipment_id: eq.id,
-          recommended_action: action,
-          reasoning,
-          current_evidence: reading,
-          historical_experience: { retrieved: pastEvents ?? [], successful: successful.length, failed: failed.length },
+          incident_id: incidentId,
+          equipment_id: entry.incident.equipmentId,
+          recommended_action: rec.recommended_action,
+          reasoning: rec.reasoning,
+          current_evidence: rec.current_evidence,
+          historical_experience: rec.historical_experience,
           risk_assessment: risk,
           status: "pending_review",
         }).select().single();
         if (recErr) throw recErr;
 
-        await addEvent(incident.id, "recommendation_prepared", `Recommendation ${recCode} prepared from ${successful.length} successful and ${failed.length} failed historical intervention(s).`);
+        await addEvent(incidentId, "recommendation_prepared", `Recommendation ${recCode} prepared by AI agent (basis: ${agentRec?.basis ?? "general_investigative"}). Awaiting human approval.`);
         await supabase.from("memory_events").insert({
           event_type: "recall",
-          incident_id: incident.id,
-          equipment_id: eq.id,
-          payload: { retrieved: (pastEvents ?? []).length, successful: successful.length, failed: failed.length },
+          incident_id: incidentId,
+          equipment_id: entry.incident.equipmentId,
+          payload: rec.historical_experience ?? { retrieved: 0 },
           hindsight_status: "demo_mode",
         });
-        await logAudit("system", "incident_created", "incidents", incident.id, { anomaly: anomaly.type, severity: anomaly.severity });
-        pipeline.push({ equipment: eq.code, anomaly: anomaly.type, incident: code, recommendation: recCode, action: "created" });
+        await logAudit("system", "recommendation_created", "recommendations", savedRec.id, { source: "agent" });
+        pipeline.push({ recommendation: recCode, incident: incidentId, action: "created_by_agent" });
       }
 
-      return ok({ ticked: true, step, readings: results, pipeline }, `Tick ${step}: ${results.length} readings processed`);
+      return ok(
+        { ticked: true, step, readings: results, pipeline, unsupportedInputs: analysis.unsupportedInputs },
+        `Tick ${step}: ${results.length} readings processed, ${analysis.incidentInserts.length} agent incident(s), ${analysis.recommendationInserts.length} agent recommendation(s)`,
+      );
     }
 
     // ---------- incidents ----------
