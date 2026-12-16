@@ -1,0 +1,585 @@
+import { createClient } from "npm:@supabase/supabase-js@2.57.4";
+
+const corsHeaders = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Client-Info, Apikey",
+};
+
+function json(body: unknown, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { ...corsHeaders, "Content-Type": "application/json" },
+  });
+}
+
+function ok(data: unknown, message = "Operation completed") {
+  return json({ success: true, data, message });
+}
+
+function fail(code: string, message: string, status = 400) {
+  return json({ success: false, error: { code, message } }, status);
+}
+
+Deno.serve(async (req: Request) => {
+  if (req.method === "OPTIONS") return new Response(null, { status: 200, headers: corsHeaders });
+
+  try {
+    const supabase = createClient(
+      Deno.env.get("SUPABASE_URL")!,
+      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
+    );
+    const url = new URL(req.url);
+    const path = url.pathname.replace(/^\/api/, "").replace(/\/$/, "");
+    const method = req.method;
+
+    // ---------- helper queries ----------
+    async function getEquipmentByCode(code: string) {
+      const { data, error } = await supabase.from("equipment").select("*").eq("code", code).maybeSingle();
+      if (error) throw error;
+      return data;
+    }
+
+    async function logAudit(actor: string, action: string, entity: string, entity_id?: string, details?: unknown) {
+      await supabase.from("audit_logs").insert({ actor, action, entity, entity_id, details: details ?? null });
+    }
+
+    async function addEvent(incidentId: string, stage: string, description: string, actor = "system") {
+      await supabase.from("incident_events").insert({ incident_id: incidentId, stage, description, actor });
+    }
+
+    async function getSession() {
+      const { data } = await supabase.from("simulation_sessions").select("*").order("started_at", { ascending: false }).limit(1).maybeSingle();
+      return data;
+    }
+
+    // ---------- routes ----------
+    if (method === "GET" && path === "/equipment") {
+      const { data, error } = await supabase.from("equipment").select("*, facilities(code, name)").order("code");
+      if (error) throw error;
+      return ok(data);
+    }
+
+    if (method === "GET" && path.startsWith("/equipment/")) {
+      const code = path.split("/")[2];
+      const eq = await getEquipmentByCode(code);
+      if (!eq) return fail("NOT_FOUND", "Equipment not found", 404);
+      const { data: readings } = await supabase.from("readings").select("*").eq("equipment_id", eq.id).order("recorded_at", { ascending: false }).limit(60);
+      return ok({ ...eq, readings });
+    }
+
+    if (method === "GET" && path === "/readings") {
+      const equipmentCode = url.searchParams.get("equipment");
+      const limit = Math.min(Number(url.searchParams.get("limit") ?? 100), 500);
+      let query = supabase.from("readings").select("*, equipment(code)").order("recorded_at", { ascending: false }).limit(limit);
+      if (equipmentCode) {
+        const eq = await getEquipmentByCode(equipmentCode);
+        if (!eq) return fail("NOT_FOUND", "Equipment not found", 404);
+        query = query.eq("equipment_id", eq.id);
+      }
+      const { data, error } = await query;
+      if (error) throw error;
+      return ok(data);
+    }
+
+    // ---------- simulation ----------
+    if (method === "POST" && path === "/simulation/start") {
+      const { scenario } = await req.json().catch(() => ({ scenario: "normal" }));
+      if (!["normal", "warning", "critical"].includes(scenario)) {
+        return fail("VALIDATION_ERROR", "Scenario must be normal, warning or critical");
+      }
+      const existing = await getSession();
+      if (existing && existing.status === "running") {
+        return ok(existing, "Simulation already running");
+      }
+      const { data, error } = await supabase.from("simulation_sessions").insert({ scenario, status: "running" }).select().single();
+      if (error) throw error;
+      await logAudit("system", "simulation_start", "simulation_session", data.id, { scenario });
+      return ok(data, "Simulation started");
+    }
+
+    if (method === "POST" && path === "/simulation/pause") {
+      const existing = await getSession();
+      if (existing) {
+        await supabase.from("simulation_sessions").update({ status: "paused" }).eq("id", existing.id);
+        await logAudit("system", "simulation_pause", "simulation_session", existing.id);
+      }
+      return ok(existing ?? null, "Simulation paused");
+    }
+
+    if (method === "POST" && path === "/simulation/reset") {
+      const existing = await getSession();
+      if (existing) {
+        await supabase.from("simulation_sessions").update({ status: "stopped" }).eq("id", existing.id);
+      }
+      // Reset equipment to normal and stop any active anomalies.
+      await supabase.from("equipment").update({ status: "normal" }).neq("code", "");
+      const { data: openIncidents } = await supabase.from("incidents").select("id, code").neq("status", "resolved");
+      if (openIncidents) {
+        for (const inc of openIncidents) {
+          await supabase.from("incidents").update({ status: "resolved", resolved_at: new Date().toISOString() }).eq("id", inc.id);
+          await addEvent(inc.id, "outcome_verification", "Incident resolved during simulation reset.");
+        }
+      }
+      await logAudit("system", "simulation_reset", "simulation_session", existing?.id);
+      return ok({ reset: true }, "Simulation reset; equipment back to normal");
+    }
+
+    if (method === "GET" && path === "/simulation/status") {
+      const session = await getSession();
+      return ok(session);
+    }
+
+    // The tick endpoint: generates one batch of readings server-side, runs anomaly detection
+    // and the whole incident -> memory -> recommendation pipeline. The frontend polls this
+    // every N seconds while a session is running; the engine itself lives entirely here.
+    if (method === "POST" && path === "/simulation/tick") {
+      const session = await getSession();
+      if (!session || session.status !== "running") {
+        return ok({ ticked: false, reason: "no_active_session" });
+      }
+      const scenario = session.scenario as "normal" | "warning" | "critical";
+      const { data: equipment, error } = await supabase.from("equipment").select("*");
+      if (error) throw error;
+
+      const step = (session.step ?? 0) + 1;
+      await supabase.from("simulation_sessions").update({ step }).eq("id", session.id);
+
+      const results = [];
+      for (const eq of equipment) {
+        // Deterministic scenario logic; step controls progression so demos are repeatable.
+        let temperature: number, vibration: number, power: number, compressor: string, readingScenario: string;
+        if (scenario === "normal") {
+          temperature = 4 + Math.sin(step / 3) * 0.8;
+          vibration = 0.9;
+          power = 7 + Math.sin(step / 2) * 0.3;
+          compressor = "running";
+          readingScenario = "normal";
+        } else if (scenario === "warning") {
+          // gradual rise over steps
+          temperature = 5 + step * 0.7;
+          vibration = 1.6 + step * 0.15;
+          power = 7.5 + step * 0.1;
+          compressor = step % 4 === 0 ? "unstable" : "running";
+          readingScenario = "warning";
+        } else {
+          temperature = 6 + step * 1.8;
+          vibration = 2.4 + step * 0.2;
+          power = 8 + step * 0.4;
+          compressor = step > 3 ? "stopped" : "unstable";
+          readingScenario = "critical";
+        }
+        temperature = Math.round(temperature * 10) / 10;
+        vibration = Math.round(vibration * 100) / 100;
+        power = Math.round(power * 100) / 100;
+
+        const { data: reading, error: rErr } = await supabase.from("readings").insert({
+          equipment_id: eq.id,
+          temperature,
+          vibration,
+          power_kw: power,
+          compressor_state: compressor,
+          scenario: readingScenario,
+        }).select().single();
+        if (rErr) throw rErr;
+
+        results.push({ equipment: eq.code, reading });
+      }
+
+      // Anomaly detection + incident pipeline (server-side, deduplicated per equipment).
+      const pipeline = [];
+      for (const eq of equipment) {
+        const reading = results.find((r) => r.equipment === eq.code)!.reading;
+        let anomaly: { type: string; severity: string; description: string } | null = null;
+
+        if (reading.temperature >= eq.critical_threshold) {
+          anomaly = { type: "high_temperature", severity: "critical", description: `Temperature ${reading.temperature}°C crossed the critical threshold (${eq.critical_threshold}°C).` };
+        } else if (reading.temperature >= eq.warning_threshold) {
+          anomaly = { type: "high_temperature", severity: "warning", description: `Temperature ${reading.temperature}°C crossed the warning threshold (${eq.warning_threshold}°C).` };
+        } else if (reading.vibration >= 2.0) {
+          anomaly = { type: "abnormal_vibration", severity: reading.vibration >= 3.0 ? "critical" : "warning", description: `Abnormal vibration detected at ${reading.vibration} mm/s.` };
+        } else if (reading.compressor_state === "stopped") {
+          anomaly = { type: "compressor_failure", severity: "critical", description: "Compressor stopped unexpectedly." };
+        }
+
+        // Update equipment status
+        const status = anomaly ? anomaly.severity : reading.scenario === "normal" ? "normal" : "warning";
+        await supabase.from("equipment").update({ status }).eq("id", eq.id);
+
+        if (!anomaly) continue;
+
+        // Deduplication: skip if an open (non-resolved) incident already exists for this equipment + anomaly type.
+        const { data: dupes } = await supabase
+          .from("incidents")
+          .select("id, code")
+          .eq("equipment_id", eq.id)
+          .eq("anomaly_type", anomaly.type)
+          .neq("status", "resolved")
+          .limit(1);
+        if (dupes && dupes.length > 0) {
+          pipeline.push({ equipment: eq.code, anomaly: anomaly.type, incident: dupes[0].code, action: "deduplicated" });
+          continue;
+        }
+
+        const code = `INC-${Date.now().toString(36).toUpperCase().slice(-6)}-${eq.code.split("-")[1]}`;
+        const { data: incident, error: iErr } = await supabase.from("incidents").insert({
+          code,
+          equipment_id: eq.id,
+          facility_id: eq.facility_id,
+          anomaly_type: anomaly.type,
+          severity: anomaly.severity,
+          description: anomaly.description,
+          suspected_cause: "Pending investigation with AI memory recall",
+          trigger_readings: reading,
+          status: "open",
+        }).select().single();
+        if (iErr) throw iErr;
+
+        await addEvent(incident.id, "anomaly_detected", `First abnormal reading: temperature ${reading.temperature}°C, vibration ${reading.vibration} mm/s, compressor ${reading.compressor_state}.`);
+        await addEvent(incident.id, "threshold_crossed", anomaly.description);
+        await addEvent(incident.id, "incident_created", `Incident ${code} created from continuous abnormal readings.`);
+
+        // ---- Memory recall (demo mode: query our own retained history) ----
+        const { data: pastEvents } = await supabase
+          .from("memory_events")
+          .select("*, incidents(code, description, suspected_cause), maintenance_records(action_performed, technician, status, outcome, notes)")
+          .eq("event_type", "retain")
+          .eq("equipment_id", eq.id);
+        await addEvent(incident.id, "memory_search", `Historical memory search initiated for equipment ${eq.code}. Retrieved ${(pastEvents ?? []).length} retained memory record(s). [DEMO MODE]`);
+
+        // ---- Recommendation generation based on retrieved experience ----
+        const successful = (pastEvents ?? []).filter((e: any) => e.maintenance_records?.status === "verified_successful");
+        const failed = (pastEvents ?? []).filter((e: any) => e.maintenance_records?.status === "failed");
+        let action: string, reasoning: string, risk: string;
+        if (successful.length > 0) {
+          action = `Perform ${successful[0].maintenance_records.action_performed.toLowerCase()} (as in historical case ${successful[0].incidents.code})`;
+          reasoning = `Historical incident ${successful[0].incidents.code} showed similar warning signs and was successfully resolved through ${successful[0].maintenance_records.action_performed.toLowerCase()}. Verification readings confirmed recovery.`;
+          risk = "Low risk: previously verified successful intervention for a similar pattern.";
+        } else if (failed.length > 0) {
+          action = "Escalate for full diagnostic inspection before repeating any prior intervention";
+          reasoning = `Historical incident ${failed[0].incidents.code} shows that ${failed[0].maintenance_records.action_performed.toLowerCase()} did NOT resolve similar symptoms. Actual root cause was ${failed[0].maintenance_records.notes?.match(/root cause was (.*?)(\.|$)/i)?.[1] ?? "different from the initial diagnosis"}. Repeating the failed intervention without inspection is not advised.`;
+          risk = "Elevated risk: previous intervention failed for this pattern; deeper root-cause inspection required.";
+        } else {
+          action = "Schedule standard diagnostic inspection of the affected system";
+          reasoning = "No direct historical match in retained memory; recommend a general diagnostic inspection and monitoring.";
+          risk = "Moderate risk: limited historical evidence available.";
+        }
+
+        const recCode = `REC-${Date.now().toString(36).toUpperCase().slice(-6)}-${eq.code.split("-")[1]}`;
+        const { data: rec, error: recErr } = await supabase.from("recommendations").insert({
+          code: recCode,
+          incident_id: incident.id,
+          equipment_id: eq.id,
+          recommended_action: action,
+          reasoning,
+          current_evidence: reading,
+          historical_experience: { retrieved: pastEvents ?? [], successful: successful.length, failed: failed.length },
+          risk_assessment: risk,
+          status: "pending_review",
+        }).select().single();
+        if (recErr) throw recErr;
+
+        await addEvent(incident.id, "recommendation_prepared", `Recommendation ${recCode} prepared from ${successful.length} successful and ${failed.length} failed historical intervention(s).`);
+        await supabase.from("memory_events").insert({
+          event_type: "recall",
+          incident_id: incident.id,
+          equipment_id: eq.id,
+          payload: { retrieved: (pastEvents ?? []).length, successful: successful.length, failed: failed.length },
+          hindsight_status: "demo_mode",
+        });
+        await logAudit("system", "incident_created", "incidents", incident.id, { anomaly: anomaly.type, severity: anomaly.severity });
+        pipeline.push({ equipment: eq.code, anomaly: anomaly.type, incident: code, recommendation: recCode, action: "created" });
+      }
+
+      return ok({ ticked: true, step, readings: results, pipeline }, `Tick ${step}: ${results.length} readings processed`);
+    }
+
+    // ---------- incidents ----------
+    if (method === "GET" && path === "/incidents") {
+      const { status, severity, equipment, search } = Object.fromEntries(url.searchParams);
+      let query = supabase.from("incidents").select("*, equipment(code, name), facilities(code, name)").order("detected_at", { ascending: false });
+      if (status) query = query.eq("status", status);
+      if (severity) query = query.eq("severity", severity);
+      if (equipment) query = query.eq("equipment.code", equipment);
+      if (search) query = query.or(`code.ilike.%${search}%,description.ilike.%${search}%`);
+      const { data, error } = await query;
+      if (error) throw error;
+      return ok(data);
+    }
+
+    if (method === "GET" && path.startsWith("/incidents/")) {
+      const id = path.split("/")[2];
+      const { data: incident } = await supabase.from("incidents").select("*, equipment(*), facilities(code, name)").eq("id", id).maybeSingle();
+      if (!incident) return fail("NOT_FOUND", "Incident not found", 404);
+      const { data: events } = await supabase.from("incident_events").select("*").eq("incident_id", id).order("created_at");
+      const { data: recs } = await supabase.from("recommendations").select("*").eq("incident_id", id).order("created_at", { ascending: false });
+      const { data: maint } = await supabase.from("maintenance_records").select("*").eq("incident_id", id).order("performed_at", { ascending: false });
+      return ok({ ...incident, events, recommendations: recs, maintenance: maint });
+    }
+
+    if (method === "PATCH" && path.startsWith("/incidents/")) {
+      const id = path.split("/")[2];
+      const body = await req.json();
+      const { status } = body;
+      if (!["open", "in_review", "maintenance", "resolved"].includes(status)) {
+        return fail("VALIDATION_ERROR", "Invalid incident status");
+      }
+      const { data, error } = await supabase.from("incidents").update({ status, resolved_at: status === "resolved" ? new Date().toISOString() : null }).eq("id", id).select().single();
+      if (error) throw error;
+      await logAudit("system", "incident_status_change", "incidents", id, { status });
+      return ok(data, "Incident updated");
+    }
+
+    // ---------- memory ----------
+    if (method === "POST" && path === "/memory/retain") {
+      const body = await req.json();
+      const { incident_id, payload } = body;
+      if (!incident_id) return fail("VALIDATION_ERROR", "incident_id is required");
+      const { data, error } = await supabase.from("memory_events").insert({
+        event_type: "retain",
+        incident_id,
+        equipment_id: payload?.equipment_id ?? null,
+        payload: payload ?? {},
+        hindsight_status: "demo_mode",
+        hindsight_reference: `local-retention-${Date.now()}`,
+      }).select().single();
+      if (error) throw error;
+      await logAudit("system", "memory_retain", "memory_events", data.id);
+      return ok(data, "Experience retained to memory (demo mode)");
+    }
+
+    if (method === "POST" && path === "/memory/search") {
+      const body = await req.json();
+      const { incident_id } = body;
+      if (!incident_id) return fail("VALIDATION_ERROR", "incident_id is required");
+      const { data: incident } = await supabase.from("incidents").select("*, equipment(code, name), facilities(code, name)").eq("id", incident_id).maybeSingle();
+      if (!incident) return fail("NOT_FOUND", "Incident not found", 404);
+      const { data: events } = await supabase
+        .from("memory_events")
+        .select("*, incidents(code, description, suspected_cause, severity, anomaly_type), maintenance_records(action_performed, technician, status, outcome, notes, performed_at)")
+        .eq("event_type", "retain");
+      // Filter to retain events for the same equipment or same anomaly type
+      const relevant = (events ?? []).filter((e: any) => e.equipment_id === incident.equipment_id || e.incidents?.anomaly_type === incident.anomaly_type);
+      const { error: meErr } = await supabase.from("memory_events").insert({
+        event_type: "recall",
+        incident_id,
+        equipment_id: incident.equipment_id,
+        payload: { retrieved: relevant.length },
+        hindsight_status: "demo_mode",
+      });
+      if (meErr) throw meErr;
+      return ok({ incident, memories: relevant, mode: "DEMO_MODE" }, `Retrieved ${relevant.length} relevant memory record(s)`);
+    }
+
+    if (method === "POST" && path === "/memory/reflect") {
+      const body = await req.json();
+      const { incident_id } = body;
+      if (!incident_id) return fail("VALIDATION_ERROR", "incident_id is required");
+      const { data: incident } = await supabase.from("incidents").select("*, equipment(*)").eq("id", incident_id).maybeSingle();
+      if (!incident) return fail("NOT_FOUND", "Incident not found", 404);
+      const { data: events } = await supabase
+        .from("memory_events")
+        .select("*, incidents(code, description, anomaly_type), maintenance_records(action_performed, technician, status, outcome, notes, verification_readings)")
+        .eq("event_type", "retain");
+      const relevant = (events ?? []).filter((e: any) => e.equipment_id === incident.equipment_id || e.incidents?.anomaly_type === incident.anomaly_type);
+      const successful = relevant.filter((e: any) => e.maintenance_records?.status === "verified_successful");
+      const failed = relevant.filter((e: any) => e.maintenance_records?.status === "failed");
+      const reflection = {
+        current_evidence: incident.trigger_readings,
+        historical_successes: successful.map((e: any) => ({ incident: e.incidents?.code, action: e.maintenance_records?.action_performed, outcome: e.maintenance_records?.outcome })),
+        historical_failures: failed.map((e: any) => ({ incident: e.incidents?.code, action: e.maintenance_records?.action_performed, outcome: e.maintenance_records?.outcome })),
+        differences: "Historical readings and current trigger readings are recorded side by side for human comparison. No fabricated similarity score is generated.",
+        missing_evidence: relevant.length === 0 ? ["No retained memory for this equipment or anomaly type", "No prior intervention outcome to compare against"] : [],
+        uncertainty: failed.length > 0 ? "A previous intervention failed for this pattern; root cause was not fully addressed by the earlier action." : "Confidence limited by available historical sample size.",
+      };
+      await supabase.from("memory_events").insert({ event_type: "reflect", incident_id, equipment_id: incident.equipment_id, payload: reflection as any, hindsight_status: "demo_mode" });
+      return ok({ incident, reflection, memories: relevant }, "Reflection completed");
+    }
+
+    // ---------- recommendations ----------
+    if (method === "GET" && path === "/recommendations") {
+      const { data, error } = await supabase.from("recommendations").select("*, incidents(code, status, severity), equipment(code, name)").order("created_at", { ascending: false });
+      if (error) throw error;
+      return ok(data);
+    }
+
+    if (method === "GET" && path.startsWith("/recommendations/")) {
+      const id = path.split("/")[2];
+      const { data: rec } = await supabase.from("recommendations").select("*, incidents(*), equipment(*)").eq("id", id).maybeSingle();
+      if (!rec) return fail("NOT_FOUND", "Recommendation not found", 404);
+      const { data: reviews } = await supabase.from("recommendation_reviews").select("*").eq("recommendation_id", id).order("created_at");
+      return ok({ ...rec, reviews });
+    }
+
+    if (method === "POST" && path === "/recommendations/generate") {
+      const body = await req.json();
+      const { incident_id } = body;
+      if (!incident_id) return fail("VALIDATION_ERROR", "incident_id is required");
+      const { data: incident } = await supabase.from("incidents").select("*").eq("id", incident_id).maybeSingle();
+      if (!incident) return fail("NOT_FOUND", "Incident not found", 404);
+      const { data: existing } = await supabase.from("recommendations").select("id").eq("incident_id", incident_id);
+      if (existing && existing.length > 0) {
+        return ok(existing, "Recommendation already exists for this incident");
+      }
+      const { data: pastEvents } = await supabase
+        .from("memory_events")
+        .select("*, incidents(code), maintenance_records(action_performed, status, notes)")
+        .eq("event_type", "retain")
+        .eq("equipment_id", incident.equipment_id);
+      const successful = (pastEvents ?? []).filter((e: any) => e.maintenance_records?.status === "verified_successful");
+      const failed = (pastEvents ?? []).filter((e: any) => e.maintenance_records?.status === "failed");
+      const action = successful.length > 0
+        ? `Perform ${successful[0].maintenance_records.action_performed.toLowerCase()} (as in ${successful[0].incidents.code})`
+        : "Escalate for full diagnostic inspection before repeating any prior intervention";
+      const code = `REC-${Date.now().toString(36).toUpperCase().slice(-6)}`;
+      const { data: rec, error: recErr } = await supabase.from("recommendations").insert({
+        code,
+        incident_id,
+        equipment_id: incident.equipment_id,
+        recommended_action: action,
+        reasoning: successful.length > 0
+          ? `Based on ${successful[0].incidents.code}: similar pattern, verified successful outcome with ${successful[0].maintenance_records.action_performed.toLowerCase()}.`
+          : "Historical evidence shows prior interventions did not resolve similar symptoms; recommend deeper inspection.",
+        current_evidence: incident.trigger_readings,
+        historical_experience: { successful: successful.length, failed: failed.length, retrieved: (pastEvents ?? []).length },
+        risk_assessment: successful.length > 0 ? "Low: previously verified successful for similar pattern." : "Elevated: prior intervention failed for this pattern.",
+        status: "pending_review",
+      }).select().single();
+      if (recErr) throw recErr;
+      await addEvent(incident_id, "recommendation_prepared", `Recommendation ${code} generated on demand.`);
+      return ok(rec, "Recommendation generated");
+    }
+
+    if (method === "POST" && path.startsWith("/recommendations/") && path.endsWith("/approve")) {
+      const id = path.split("/")[2];
+      const body = await req.json();
+      const { note, reviewer } = body;
+      const { data: rec } = await supabase.from("recommendations").select("*, incident_id").eq("id", id).maybeSingle();
+      if (!rec) return fail("NOT_FOUND", "Recommendation not found", 404);
+      if (rec.status !== "pending_review") return fail("INVALID_STATE", "Only pending recommendations can be approved");
+      await supabase.from("recommendations").update({ status: "approved" }).eq("id", id);
+      await supabase.from("recommendation_reviews").insert({ recommendation_id: id, reviewer: reviewer ?? "Operator", action: "approved", note });
+      await addEvent(rec.incident_id, "human_review", `Recommendation approved by ${reviewer ?? "Operator"}. ${note ?? ""}`);
+      await supabase.from("incidents").update({ status: "in_review" }).eq("id", rec.incident_id);
+      await logAudit(reviewer ?? "Operator", "recommendation_approve", "recommendations", id);
+      return ok({ id, status: "approved" }, "Recommendation approved");
+    }
+
+    if (method === "POST" && path.startsWith("/recommendations/") && path.endsWith("/reject")) {
+      const id = path.split("/")[2];
+      const body = await req.json();
+      const { note, reviewer } = body;
+      const { data: rec } = await supabase.from("recommendations").select("*, incident_id").eq("id", id).maybeSingle();
+      if (!rec) return fail("NOT_FOUND", "Recommendation not found", 404);
+      if (rec.status !== "pending_review") return fail("INVALID_STATE", "Only pending recommendations can be rejected");
+      await supabase.from("recommendations").update({ status: "rejected" }).eq("id", id);
+      await supabase.from("recommendation_reviews").insert({ recommendation_id: id, reviewer: reviewer ?? "Operator", action: "rejected", note });
+      await addEvent(rec.incident_id, "human_review", `Recommendation rejected by ${reviewer ?? "Operator"}. ${note ?? "No note provided."}`);
+      await logAudit(reviewer ?? "Operator", "recommendation_reject", "recommendations", id);
+      return ok({ id, status: "rejected" }, "Recommendation rejected");
+    }
+
+    // ---------- maintenance ----------
+    if (method === "GET" && path === "/maintenance") {
+      const { data, error } = await supabase.from("maintenance_records").select("*, incidents(code), equipment(code, name)").order("performed_at", { ascending: false });
+      if (error) throw error;
+      return ok(data);
+    }
+
+    if (method === "POST" && path === "/maintenance") {
+      const body = await req.json();
+      const { equipment_id, incident_id, action_performed, technician, notes } = body;
+      if (!equipment_id || !action_performed || !technician) {
+        return fail("VALIDATION_ERROR", "equipment_id, action_performed and technician are required");
+      }
+      const code = `MAINT-${Date.now().toString(36).toUpperCase().slice(-6)}`;
+      const { data, error } = await supabase.from("maintenance_records").insert({
+        code, equipment_id, incident_id: incident_id || null, action_performed, technician, notes,
+        status: "proposed",
+      }).select().single();
+      if (error) throw error;
+      if (incident_id) await addEvent(incident_id, "maintenance_action", `Maintenance ${code} proposed: ${action_performed}. Technician: ${technician}.`, technician);
+      await logAudit(technician, "maintenance_create", "maintenance_records", data.id);
+      return ok(data, "Maintenance record created");
+    }
+
+    if (method === "PATCH" && path.startsWith("/maintenance/")) {
+      const id = path.split("/")[2];
+      const body = await req.json();
+      const { status, outcome, verification_readings, follow_up_notes, technician } = body;
+      const valid = ["proposed", "approved", "in_progress", "completed", "verified_successful", "failed", "unable_to_determine"];
+      if (status && !valid.includes(status)) return fail("VALIDATION_ERROR", "Invalid maintenance status");
+
+      const { data: record } = await supabase.from("maintenance_records").select("*, incident_id, equipment_id").eq("id", id).maybeSingle();
+      if (!record) return fail("NOT_FOUND", "Maintenance record not found", 404);
+
+      const updates: Record<string, unknown> = {};
+      if (status) updates.status = status;
+      if (outcome) updates.outcome = outcome;
+      if (verification_readings) updates.verification_readings = verification_readings;
+      if (follow_up_notes) updates.follow_up_notes = follow_up_notes;
+
+      // Outcome verification is a separate, explicit step: verification readings are required
+      // to mark a record verified_successful.
+      if (status === "verified_successful" && !verification_readings) {
+        return fail("VALIDATION_ERROR", "Verification readings are required to mark outcome as verified successful");
+      }
+
+      const { data, error } = await supabase.from("maintenance_records").update(updates).eq("id", id).select().single();
+      if (error) throw error;
+
+      if (record.incident_id) {
+        if (status === "completed") {
+          await addEvent(record.incident_id, "maintenance_action", `Maintenance performed by ${technician ?? "technician"}. Awaiting verification readings.`, technician);
+          await supabase.from("incidents").update({ status: "maintenance" }).eq("id", record.incident_id);
+        }
+        if (["verified_successful", "failed", "unable_to_determine"].includes(status)) {
+          await addEvent(record.incident_id, "outcome_verification", `Outcome recorded: ${status.replace(/_/g, " ")}. ${outcome ?? ""}`, technician);
+          if (status === "verified_successful") {
+            await supabase.from("incidents").update({ status: "resolved", resolved_at: new Date().toISOString() }).eq("id", record.incident_id);
+            await supabase.from("equipment").update({ status: "normal" }).eq("id", record.equipment_id);
+            // Memory retention only after verified outcome
+            await supabase.from("memory_events").insert({
+              event_type: "retain",
+              incident_id: record.incident_id,
+              equipment_id: record.equipment_id,
+              payload: { intervention: data.action_performed, outcome: "verified_successful", verification_readings },
+              hindsight_status: "demo_mode",
+              hindsight_reference: `local-retention-${Date.now()}`,
+            });
+          }
+        }
+      }
+      await logAudit(technician ?? "system", "maintenance_update", "maintenance_records", id, { status });
+      return ok(data, "Maintenance record updated");
+    }
+
+    // ---------- overview / dashboard ----------
+    if (method === "GET" && path === "/overview") {
+      const { data: equipment } = await supabase.from("equipment").select("*, facilities(code, name)");
+      const { data: incidents } = await supabase.from("incidents").select("*, equipment(code)").order("detected_at", { ascending: false });
+      const { count: memoryCount } = await supabase.from("memory_events").select("id", { count: "exact", head: true });
+      const { data: latestReadings } = await supabase.from("readings").select("*, equipment(code)").order("recorded_at", { ascending: false }).limit(50);
+      const active = (incidents ?? []).filter((i) => i.status !== "resolved");
+      return ok({
+        equipment: equipment ?? [],
+        incidents: incidents ?? [],
+        memoryCount: memoryCount ?? 0,
+        latestReadings: latestReadings ?? [],
+        stats: {
+          totalEquipment: (equipment ?? []).length,
+          normal: (equipment ?? []).filter((e) => e.status === "normal").length,
+          warning: (equipment ?? []).filter((e) => e.status === "warning").length,
+          critical: (equipment ?? []).filter((e) => e.status === "critical").length,
+          activeIncidents: active.length,
+          totalIncidents: (incidents ?? []).length,
+          criticalIncidents: (incidents ?? []).filter((i) => i.severity === "critical" && i.status !== "resolved").length,
+        },
+      });
+    }
+
+    return fail("NOT_FOUND", `No route for ${method} ${path}`, 404);
+  } catch (err) {
+    return json({ success: false, error: { code: "INTERNAL_ERROR", message: err instanceof Error ? err.message : "Unexpected server error" } }, 500);
+  }
+});

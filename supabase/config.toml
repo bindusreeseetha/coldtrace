@@ -1,0 +1,4 @@
+project_id = "coldtrace"
+
+[functions.api]
+verify_jwt = false
