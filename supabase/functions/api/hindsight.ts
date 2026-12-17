@@ -23,7 +23,22 @@ export function getHindsightConfig(): HindsightConfig | null {
   const apiKey = Deno.env.get("HINDSIGHT_API_KEY");
   const bankId = Deno.env.get("HINDSIGHT_BANK_ID");
   if (!baseUrl || !apiKey || !bankId) return null;
+  // Guard against placeholder or malformed values (e.g. the var name saved as its own value).
+  if (!/^https?:\/\//.test(baseUrl)) return null;
   return { baseUrl: baseUrl.replace(/\/$/, ""), apiKey, bankId };
+}
+
+/** Per-variable presence/shape check. Reports booleans only — never values. */
+export function getHindsightDiagnostics(): Record<string, unknown> {
+  const baseUrl = Deno.env.get("HINDSIGHT_BASE_URL");
+  const apiKey = Deno.env.get("HINDSIGHT_API_KEY");
+  const bankId = Deno.env.get("HINDSIGHT_BANK_ID");
+  const isPlaceholder = (v: string | undefined, name: string) => v === undefined || v === null || v === "" || v === name;
+  return {
+    HINDSIGHT_BASE_URL: { present: !isPlaceholder(baseUrl, "HINDSIGHT_BASE_URL"), is_http_url: baseUrl ? /^https?:\/\//.test(baseUrl) : false },
+    HINDSIGHT_API_KEY: { present: !isPlaceholder(apiKey, "HINDSIGHT_API_KEY") },
+    HINDSIGHT_BANK_ID: { present: !isPlaceholder(bankId, "HINDSIGHT_BANK_ID") },
+  };
 }
 
 export function getHindsightMode(): HindsightMode {

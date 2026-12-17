@@ -4,6 +4,7 @@ import { analyzeColdtrace } from "./agent/adapters/analyzeColdtrace.ts";
 import { mapAnomalyType } from "./agent/adapters/coldtrace.ts";import type { HistoricalExperience } from "./agent/types.ts";
 import {
   getHindsightConfig,
+  getHindsightDiagnostics,
   checkHindsightConnection,
   hindsightRetain,
   hindsightRecall,
@@ -93,11 +94,37 @@ Deno.serve(async (req: Request) => {
       return attempted ? "unavailable" : "demo_mode";
     }
 
-    async function buildLocalExperiences(): Promise<HistoricalExperience[]> {
-      const { data: retainEvents } = await supabase
+    // memory_events has no FK to maintenance_records, so embedded joins between the two are
+    // impossible. Fetch both and stitch by incident_id. The newest maintenance record per
+    // incident is attached as `maintenance_records`.
+    async function fetchRetainEvents(memoryColumns = "*"): Promise<any[]> {
+      const { data: events, error } = await supabase
         .from("memory_events")
-        .select("*, incidents(code, description, anomaly_type), maintenance_records(action_performed, status, outcome, notes, performed_at)")
+        .select(`${memoryColumns}, incidents(code, description, suspected_cause, severity, anomaly_type)`)
         .eq("event_type", "retain");
+      if (error) throw error;
+      const rows = events ?? [];
+      const incidentIds = [...new Set(rows.map((e: any) => e.incident_id).filter(Boolean))];
+      const maintByIncident = new Map<string, any>();
+      if (incidentIds.length > 0) {
+        const { data: maint, error: mErr } = await supabase
+          .from("maintenance_records")
+          .select("incident_id, action_performed, technician, status, outcome, notes, verification_readings, performed_at")
+          .in("incident_id", incidentIds)
+          .order("performed_at", { ascending: false });
+        if (mErr) throw mErr;
+        for (const m of maint ?? []) {
+          if (!maintByIncident.has(m.incident_id)) maintByIncident.set(m.incident_id, m);
+        }
+      }
+      return rows.map((e: any) => ({
+        ...e,
+        maintenance_records: e.incident_id ? maintByIncident.get(e.incident_id) ?? null : null,
+      }));
+    }
+
+    async function buildLocalExperiences(): Promise<HistoricalExperience[]> {
+      const retainEvents = await fetchRetainEvents();
       return (retainEvents ?? [])
         .filter((e: any) => e.maintenance_records && e.incidents && agentWarningType[e.incidents.anomaly_type])
         .map((e: any) => ({
@@ -221,10 +248,7 @@ Deno.serve(async (req: Request) => {
         recallFailure = recalled.error;
       }
       const mode = recallFailure ? "unavailable" : hindsightEventStatus(null, getHindsightConfig() !== null);
-      const { data: events } = await supabase
-        .from("memory_events")
-        .select("*, incidents(code, description, suspected_cause, severity, anomaly_type), maintenance_records(action_performed, technician, status, outcome, notes, performed_at)")
-        .eq("event_type", "retain");
+      const events = await fetchRetainEvents();
       const relevant = (events ?? []).filter((e: any) => e.equipment_id === incident.equipment_id || e.incidents?.anomaly_type === incident.anomaly_type);
       await supabase.from("memory_events").insert({
         event_type: "recall",
@@ -238,10 +262,7 @@ Deno.serve(async (req: Request) => {
 
     // Local (demo) reflection: compares current trigger readings with retained outcomes.
     async function buildLocalReflection(incident: any): Promise<{ reflection: Record<string, unknown>; relevant: any[] }> {
-      const { data: events } = await supabase
-        .from("memory_events")
-        .select("*, incidents(code, description, anomaly_type), maintenance_records(action_performed, technician, status, outcome, notes, verification_readings)")
-        .eq("event_type", "retain");
+      const events = await fetchRetainEvents();
       const relevant = (events ?? []).filter((e: any) => e.equipment_id === incident.equipment_id || e.incidents?.anomaly_type === incident.anomaly_type);
       const successful = relevant.filter((e: any) => e.maintenance_records?.status === "verified_successful");
       const failed = relevant.filter((e: any) => e.maintenance_records?.status === "failed");
@@ -649,11 +670,19 @@ Deno.serve(async (req: Request) => {
     if (method === "GET" && path === "/memory/status") {
       const cfg = getHindsightConfig();
       if (!cfg) {
+        const diag = getHindsightDiagnostics();
+        const allPresent = Object.values(diag).every((d: any) => d.present);
+        const malformed = !allPresent
+          ? "one or more variables are missing"
+          : "HINDSIGHT_BASE_URL is present but is not a valid http(s) URL";
         return ok({
-          configured: false,
+          configured: allPresent,
           status: "configuration_required",
           mode: "DEMO_MODE",
-          message: "HINDSIGHT_BASE_URL, HINDSIGHT_API_KEY and HINDSIGHT_BANK_ID are not configured; memory runs on local retained records in demo mode.",
+          diagnostics: diag,
+          message: allPresent
+            ? `Hindsight variables exist but could not be used: ${malformed}; memory runs on local retained records in demo mode.`
+            : "HINDSIGHT_BASE_URL, HINDSIGHT_API_KEY and HINDSIGHT_BANK_ID are not fully configured; memory runs on local retained records in demo mode.",
         });
       }
       const { cfg: live, error, stats } = await liveHindsight();
