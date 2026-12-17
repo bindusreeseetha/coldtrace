@@ -250,7 +250,7 @@ export async function hindsightRecall(
   limit = 5,
 ): Promise<{ ok: true; experiences: HistoricalExperience[] } | { ok: false; error: string }> {
   try {
-    const res = await hindsightFetch(cfg, `/v1/default/banks/${cfg.bankId}/recall`, {
+    const res = await hindsightFetch(cfg, `/v1/default/banks/${cfg.bankId}/memories/recall`, {
       method: "POST",
       body: JSON.stringify({
         query:
