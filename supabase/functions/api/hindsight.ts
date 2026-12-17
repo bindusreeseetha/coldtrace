@@ -24,8 +24,10 @@ export function getHindsightConfig(): HindsightConfig | null {
   const bankId = Deno.env.get("HINDSIGHT_BANK_ID");
   if (!baseUrl || !apiKey || !bankId) return null;
   // Guard against placeholder or malformed values (e.g. the var name saved as its own value).
-  if (!/^https?:\/\//.test(baseUrl)) return null;
-  return { baseUrl: baseUrl.replace(/\/$/, ""), apiKey, bankId };
+  // Values are trimmed: a trailing newline or space in a saved secret causes auth failures.
+  const cleanBase = baseUrl.trim().replace(/\/$/, "");
+  if (!/^https?:\/\//.test(cleanBase)) return null;
+  return { baseUrl: cleanBase, apiKey: apiKey.trim(), bankId: bankId.trim() };
 }
 
 /** Per-variable presence/shape check. Reports booleans only — never values. */
@@ -104,7 +106,11 @@ export async function checkHindsightConnection(
       }
       statsRes = await hindsightFetch(cfg, `/v1/default/banks/${cfg.bankId}/stats`);
     }
-    if (!statsRes.ok) return { ok: false, error: `Bank stats failed (${statsRes.status})` };
+    if (!statsRes.ok) {
+      // Include the service's own error text (never contains credentials) for diagnosis.
+      const detail = (await statsRes.text().catch(() => "")).slice(0, 300);
+      return { ok: false, error: `Bank stats failed (${statsRes.status})${detail ? `: ${detail}` : ""}` };
+    }
     const stats = (await statsRes.json()) as BankStats;
     return { ok: true, stats };
   } catch (err) {
@@ -288,6 +294,7 @@ export async function hindsightReflect(
           `State clearly which past interventions succeeded or failed and why, and flag any uncertainty. Never invent incidents.`,
         budget: "low",
         max_tokens: 1024,
+        include: { facts: {} },
       }),
     });
     if (!res.ok) return { ok: false, error: `Reflect failed (${res.status})` };
