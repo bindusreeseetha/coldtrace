@@ -7,7 +7,7 @@ import {
   toIncidentInserts,
   toRecommendationInserts,
   toSimulatedReadings,
-} from './coldtrace';
+} from './coldtrace.ts';
 import type { ColdtraceEquipmentRow, ColdtraceReadingRow } from './coldtrace.ts';
 
 export interface AnalyzeColdtraceInput {

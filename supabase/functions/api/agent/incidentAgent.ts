@@ -8,7 +8,7 @@ import type {
   Severity,
   SimulatedReading,
   WarningType,
-} from './types';
+} from './types.ts';
 
 /** Cold-storage default upper temperature limit applied when no specific limit is supplied. */
 export const DEFAULT_TEMPERATURE_LIMIT_C = -18;
@@ -336,7 +336,7 @@ export async function runIncidentAnalysis(
   }
 
   // Temporary testing adapter; the real Hindsight integration replaces only this client.
-  const { createMockHindsightClient } = await import('./hindsightClient');
+  const { createMockHindsightClient } = await import('./hindsightClient.ts');
   const client = createMockHindsightClient(options.experiences ?? []);
 
   const incidentAnalyses: IncidentAnalysis[] = [];

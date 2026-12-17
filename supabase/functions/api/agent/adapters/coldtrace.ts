@@ -4,7 +4,7 @@ import type {
   Severity,
   SimulatedReading,
   WarningType,
-} from '../types';
+} from '../types.ts';
 
 /**
  * Structural types matching the team repo's src/types/index.ts — declared
