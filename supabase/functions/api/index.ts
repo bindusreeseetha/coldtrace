@@ -1,7 +1,8 @@
+// COLDTRACE api server function — force redeploy marker 2026-12-17.
 import { createClient } from "npm:@supabase/supabase-js@2.57.4";
-import { analyzeColdtrace } from "./agent/adapters/analyzeColdtrace";
-import { mapAnomalyType } from "./agent/adapters/coldtrace";
-import type { HistoricalExperience } from "./agent/types";
+import { analyzeColdtrace } from "./agent/adapters/analyzeColdtrace.ts";
+import { mapAnomalyType } from "./agent/adapters/coldtrace.ts";
+import type { HistoricalExperience } from "./agent/types.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",

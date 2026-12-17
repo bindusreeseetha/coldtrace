@@ -1,4 +1,4 @@
-import type { HistoricalExperience, WarningType } from './types';
+import type { HistoricalExperience, WarningType } from './types.ts';
 
 export interface HindsightQuery {
   warningTypes: WarningType[];

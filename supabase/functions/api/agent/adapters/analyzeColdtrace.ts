@@ -1,5 +1,5 @@
-import { runIncidentAnalysis } from '../incidentAgent';
-import type { HistoricalExperience } from '../types';
+import { runIncidentAnalysis } from '../incidentAgent.ts';
+import type { HistoricalExperience } from '../types.ts';
 import {
   collectUnsupportedInputs,
   equipmentToLimits,
@@ -8,7 +8,7 @@ import {
   toRecommendationInserts,
   toSimulatedReadings,
 } from './coldtrace';
-import type { ColdtraceEquipmentRow, ColdtraceReadingRow } from './coldtrace';
+import type { ColdtraceEquipmentRow, ColdtraceReadingRow } from './coldtrace.ts';
 
 export interface AnalyzeColdtraceInput {
   readingRows: ColdtraceReadingRow[];
