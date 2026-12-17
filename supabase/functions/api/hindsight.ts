@@ -33,11 +33,17 @@ export function getHindsightDiagnostics(): Record<string, unknown> {
   const baseUrl = Deno.env.get("HINDSIGHT_BASE_URL");
   const apiKey = Deno.env.get("HINDSIGHT_API_KEY");
   const bankId = Deno.env.get("HINDSIGHT_BANK_ID");
-  const isPlaceholder = (v: string | undefined, name: string) => v === undefined || v === null || v === "" || v === name;
+  const isPlaceholder = (v: string | undefined, name: string) => v === name;
+  const isMissing = (v: string | undefined) => v === undefined || v === null || v === "";
   return {
-    HINDSIGHT_BASE_URL: { present: !isPlaceholder(baseUrl, "HINDSIGHT_BASE_URL"), is_http_url: baseUrl ? /^https?:\/\//.test(baseUrl) : false },
-    HINDSIGHT_API_KEY: { present: !isPlaceholder(apiKey, "HINDSIGHT_API_KEY") },
-    HINDSIGHT_BANK_ID: { present: !isPlaceholder(bankId, "HINDSIGHT_BANK_ID") },
+    HINDSIGHT_BASE_URL: {
+      present: !isMissing(baseUrl) && !isPlaceholder(baseUrl, "HINDSIGHT_BASE_URL"),
+      missing: isMissing(baseUrl),
+      placeholder_detected: isPlaceholder(baseUrl, "HINDSIGHT_BASE_URL"),
+      is_http_url: baseUrl ? /^https?:\/\//.test(baseUrl) : false,
+    },
+    HINDSIGHT_API_KEY: { present: !isMissing(apiKey) && !isPlaceholder(apiKey, "HINDSIGHT_API_KEY"), missing: isMissing(apiKey), placeholder_detected: isPlaceholder(apiKey, "HINDSIGHT_API_KEY") },
+    HINDSIGHT_BANK_ID: { present: !isMissing(bankId) && !isPlaceholder(bankId, "HINDSIGHT_BANK_ID"), missing: isMissing(bankId), placeholder_detected: isPlaceholder(bankId, "HINDSIGHT_BANK_ID") },
   };
 }
 

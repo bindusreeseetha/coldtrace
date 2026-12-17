@@ -95,15 +95,9 @@ Deno.serve(async (req: Request) => {
     }
 
     // memory_events has no FK to maintenance_records, so embedded joins between the two are
-    // impossible. Fetch both and stitch by incident_id. The newest maintenance record per
-    // incident is attached as `maintenance_records`.
-    async function fetchRetainEvents(memoryColumns = "*"): Promise<any[]> {
-      const { data: events, error } = await supabase
-        .from("memory_events")
-        .select(`${memoryColumns}, incidents(code, description, suspected_cause, severity, anomaly_type)`)
-        .eq("event_type", "retain");
-      if (error) throw error;
-      const rows = events ?? [];
+    // impossible. Fetch maintenance records separately and stitch by incident_id. The newest
+    // maintenance record per incident is attached as `maintenance_records`.
+    async function attachMaintenanceRecords(rows: any[]): Promise<any[]> {
       const incidentIds = [...new Set(rows.map((e: any) => e.incident_id).filter(Boolean))];
       const maintByIncident = new Map<string, any>();
       if (incidentIds.length > 0) {
@@ -121,6 +115,15 @@ Deno.serve(async (req: Request) => {
         ...e,
         maintenance_records: e.incident_id ? maintByIncident.get(e.incident_id) ?? null : null,
       }));
+    }
+
+    async function fetchRetainEvents(memoryColumns = "*"): Promise<any[]> {
+      const { data: events, error } = await supabase
+        .from("memory_events")
+        .select(`${memoryColumns}, incidents(code, description, suspected_cause, severity, anomaly_type)`)
+        .eq("event_type", "retain");
+      if (error) throw error;
+      return attachMaintenanceRecords(events ?? []);
     }
 
     async function buildLocalExperiences(): Promise<HistoricalExperience[]> {
@@ -710,11 +713,11 @@ Deno.serve(async (req: Request) => {
       const limit = Math.min(Number(url.searchParams.get("limit") ?? 50), 200);
       const { data, error } = await supabase
         .from("memory_events")
-        .select("*, incidents(code, description, anomaly_type), maintenance_records(action_performed, technician, status, outcome, notes, performed_at)")
+        .select("*, incidents(code, description, anomaly_type)")
         .order("created_at", { ascending: false })
         .limit(limit);
       if (error) throw error;
-      return ok(data);
+      return ok(await attachMaintenanceRecords(data ?? []));
     }
 
     if (method === "POST" && path === "/memory/retain") {
@@ -817,11 +820,7 @@ Deno.serve(async (req: Request) => {
       if (existing && existing.length > 0) {
         return ok(existing, "Recommendation already exists for this incident");
       }
-      const { data: pastEvents } = await supabase
-        .from("memory_events")
-        .select("*, incidents(code), maintenance_records(action_performed, status, notes)")
-        .eq("event_type", "retain")
-        .eq("equipment_id", incident.equipment_id);
+      const pastEvents = (await fetchRetainEvents("id, equipment_id")).filter((e: any) => e.equipment_id === incident.equipment_id);
       const successful = (pastEvents ?? []).filter((e: any) => e.maintenance_records?.status === "verified_successful");
       const failed = (pastEvents ?? []).filter((e: any) => e.maintenance_records?.status === "failed");
       const action = successful.length > 0
