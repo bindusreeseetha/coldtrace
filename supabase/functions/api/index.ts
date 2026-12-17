@@ -2,6 +2,14 @@
 import { createClient } from "npm:@supabase/supabase-js@2.57.4";
 import { analyzeColdtrace } from "./agent/adapters/analyzeColdtrace.ts";
 import { mapAnomalyType } from "./agent/adapters/coldtrace.ts";import type { HistoricalExperience } from "./agent/types.ts";
+import {
+  getHindsightConfig,
+  checkHindsightConnection,
+  hindsightRetain,
+  hindsightRecall,
+  hindsightReflect,
+  type HindsightConfig,
+} from "./hindsight.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -54,6 +62,60 @@ Deno.serve(async (req: Request) => {
     async function getSession() {
       const { data } = await supabase.from("simulation_sessions").select("*").order("started_at", { ascending: false }).limit(1).maybeSingle();
       return data;
+    }
+
+    // ---------- Hindsight (real memory service) ----------
+    // 'connected' only after a verified live health + bank check; result cached briefly so
+    // ticks stay fast. Any Hindsight failure degrades to local demo memory and never breaks
+    // monitoring, detection or recommendations.
+    let hindsightCache: { at: number; live: HindsightConfig | null; error?: string; stats?: Record<string, unknown> } | null = null;
+    async function liveHindsight(): Promise<{ cfg: HindsightConfig | null; error?: string; stats?: Record<string, unknown> }> {
+      const cfg = getHindsightConfig();
+      if (!cfg) return { cfg: null };
+      const now = Date.now();
+      if (hindsightCache && now - hindsightCache.at < 60_000) {
+        return { cfg: hindsightCache.live, error: hindsightCache.error, stats: hindsightCache.stats };
+      }
+      const check = await checkHindsightConnection(cfg);
+      hindsightCache = check.ok
+        ? { at: now, live: cfg, stats: check.stats as Record<string, unknown> }
+        : { at: now, live: null, error: check.error };
+      return { cfg: hindsightCache.live, error: hindsightCache.error, stats: hindsightCache.stats };
+    }
+
+    const agentWarningType: Record<string, "temperature_above_threshold" | "compressor_abnormal"> = {
+      high_temperature: "temperature_above_threshold",
+      compressor_failure: "compressor_abnormal",
+    };
+
+    function hindsightEventStatus(live: HindsightConfig | null, attempted: boolean): "connected" | "demo_mode" | "unavailable" {
+      if (live) return "connected";
+      return attempted ? "unavailable" : "demo_mode";
+    }
+
+    async function buildLocalExperiences(): Promise<HistoricalExperience[]> {
+      const { data: retainEvents } = await supabase
+        .from("memory_events")
+        .select("*, incidents(code, description, anomaly_type), maintenance_records(action_performed, status, outcome, notes, performed_at)")
+        .eq("event_type", "retain");
+      return (retainEvents ?? [])
+        .filter((e: any) => e.maintenance_records && e.incidents && agentWarningType[e.incidents.anomaly_type])
+        .map((e: any) => ({
+          id: e.incidents.code as string,
+          incidentSummary: `${e.incidents.code}: ${e.incidents.description}`,
+          warningTypes: [agentWarningType[e.incidents.anomaly_type]],
+          intervention: {
+            action: e.maintenance_records.action_performed as string,
+            outcome: (e.maintenance_records.status === "verified_successful"
+              ? "resolved"
+              : e.maintenance_records.status === "failed"
+                ? "failed"
+                : "partially_resolved") as "resolved" | "failed" | "partially_resolved",
+            notes: (e.maintenance_records.notes ?? undefined) as string | undefined,
+          },
+          similarity: 1,
+          recordedAt: e.maintenance_records.performed_at ?? e.created_at,
+        }));
     }
 
     // ---------- routes ----------
@@ -222,33 +284,35 @@ Deno.serve(async (req: Request) => {
         power_kw: r.power_kw === null || r.power_kw === undefined ? undefined : Number(r.power_kw),
       }));
 
-      // Demo-mode memory recall: retained outcomes from our own records seed the agent's experience lookup.
-      const { data: retainEvents } = await supabase
-        .from("memory_events")
-        .select("*, incidents(code, description, anomaly_type), maintenance_records(action_performed, status, outcome, notes, performed_at)")
-        .eq("event_type", "retain");
-      const agentWarningType: Record<string, "temperature_above_threshold" | "compressor_abnormal"> = {
-        high_temperature: "temperature_above_threshold",
-        compressor_failure: "compressor_abnormal",
-      };
-      const experiences: HistoricalExperience[] = (retainEvents ?? [])
-        .filter((e: any) => e.maintenance_records && e.incidents && agentWarningType[e.incidents.anomaly_type])
-        .map((e: any) => ({
-          id: e.id as string,
-          incidentSummary: `${e.incidents.code}: ${e.incidents.description}`,
-          warningTypes: [agentWarningType[e.incidents.anomaly_type]],
-          intervention: {
-            action: e.maintenance_records.action_performed as string,
-            outcome: (e.maintenance_records.status === "verified_successful"
-              ? "resolved"
-              : e.maintenance_records.status === "failed"
-                ? "failed"
-                : "partially_resolved") as "resolved" | "failed" | "partially_resolved",
-            notes: (e.maintenance_records.notes ?? undefined) as string | undefined,
-          },
-          similarity: 1,
-          recordedAt: e.maintenance_records.performed_at ?? e.created_at,
-        }));
+      // Memory recall before analysis: prefer real Hindsight recall; fall back to our own
+      // retained records (demo memory). Recall failure never blocks detection.
+      const { cfg: live, error: hindsightError } = await liveHindsight();
+      const configured = getHindsightConfig() !== null;
+      let experiences: HistoricalExperience[] = [];
+      let recallMode: "connected" | "demo_mode" | "unavailable" = hindsightEventStatus(live, configured);
+      let recallRetrieved = 0;
+      if (live) {
+        let liveFailed = false;
+        for (const wt of new Set(Object.values(agentWarningType))) {
+          const recalled = await hindsightRecall(live, { warningTypes: [wt] }, 5);
+          if (recalled.ok) {
+            for (const exp of recalled.experiences) {
+              if (!experiences.some((e) => e.id === exp.id)) experiences.push(exp);
+            }
+          } else {
+            liveFailed = true;
+          }
+        }
+        recallRetrieved = experiences.length;
+        if (liveFailed && experiences.length === 0) {
+          recallMode = "unavailable";
+          experiences = await buildLocalExperiences();
+          recallRetrieved = experiences.length;
+        }
+      } else {
+        experiences = await buildLocalExperiences();
+        recallRetrieved = experiences.length;
+      }
 
       const analysis = await analyzeColdtrace({
         readingRows,
@@ -381,19 +445,27 @@ Deno.serve(async (req: Request) => {
         if (recErr) throw recErr;
 
         await addEvent(incidentId, "recommendation_prepared", `Recommendation ${recCode} prepared by AI agent (basis: ${agentRec?.basis ?? "general_investigative"}). Awaiting human approval.`);
-        await supabase.from("memory_events").insert({
-          event_type: "recall",
-          incident_id: incidentId,
-          equipment_id: entry.incident.equipmentId,
-          payload: rec.historical_experience ?? { retrieved: 0 },
-          hindsight_status: "demo_mode",
-        });
         await logAudit("system", "recommendation_created", "recommendations", savedRec.id, { source: "agent" });
         pipeline.push({ recommendation: recCode, incident: incidentId, action: "created_by_agent" });
       }
 
+      // One recall record per analysis batch: documents which memory source fed the agent.
+      if (analysis.analysis.incidents.length > 0) {
+        await supabase.from("memory_events").insert({
+          event_type: "recall",
+          payload: {
+            mode: recallMode,
+            retrieved: recallRetrieved,
+            source: recallMode === "connected" ? "hindsight" : "local_retained_records",
+            error: recallMode === "unavailable" ? (hindsightError ?? "Hindsight recall failed") : null,
+          },
+          hindsight_status: recallMode,
+          hindsight_reference: recallMode === "connected" && live ? live.bankId : null,
+        });
+      }
+
       return ok(
-        { ticked: true, step, readings: results, pipeline, unsupportedInputs: analysis.unsupportedInputs },
+        { ticked: true, step, readings: results, pipeline, unsupportedInputs: analysis.unsupportedInputs, memory: { mode: recallMode, retrieved: recallRetrieved } },
         `Tick ${step}: ${results.length} readings processed, ${analysis.incidentInserts.length} agent incident(s), ${analysis.recommendationInserts.length} agent recommendation(s)`,
       );
     }
