@@ -14,6 +14,7 @@ const TIMEOUT_MS = 8000;
 
 export interface HindsightConfig {
   baseUrl: string;
+  /** Optional: self-hosted Hindsight OSS runs without auth by default. When set, it is sent as a Bearer token. */
   apiKey: string;
   bankId: string;
 }
@@ -22,12 +23,13 @@ export function getHindsightConfig(): HindsightConfig | null {
   const baseUrl = Deno.env.get("HINDSIGHT_BASE_URL");
   const apiKey = Deno.env.get("HINDSIGHT_API_KEY");
   const bankId = Deno.env.get("HINDSIGHT_BANK_ID");
-  if (!baseUrl || !apiKey || !bankId) return null;
+  // API key is optional (self-hosted OSS has no auth by default); base URL and bank are required.
+  if (!baseUrl || !bankId) return null;
   // Guard against placeholder or malformed values (e.g. the var name saved as its own value).
   // Values are trimmed: a trailing newline or space in a saved secret causes auth failures.
   const cleanBase = baseUrl.trim().replace(/\/$/, "");
   if (!/^https?:\/\//.test(cleanBase)) return null;
-  return { baseUrl: cleanBase, apiKey: apiKey.trim(), bankId: bankId.trim() };
+  return { baseUrl: cleanBase, apiKey: apiKey ? apiKey.trim() : "", bankId: bankId.trim() };
 }
 
 /** Per-variable presence/shape check. Reports booleans only — never values. */
@@ -44,7 +46,7 @@ export function getHindsightDiagnostics(): Record<string, unknown> {
       placeholder_detected: isPlaceholder(baseUrl, "HINDSIGHT_BASE_URL"),
       is_http_url: baseUrl ? /^https?:\/\//.test(baseUrl) : false,
     },
-    HINDSIGHT_API_KEY: { present: !isMissing(apiKey) && !isPlaceholder(apiKey, "HINDSIGHT_API_KEY"), missing: isMissing(apiKey), placeholder_detected: isPlaceholder(apiKey, "HINDSIGHT_API_KEY") },
+    HINDSIGHT_API_KEY: { present: !isMissing(apiKey) && !isPlaceholder(apiKey, "HINDSIGHT_API_KEY"), missing: isMissing(apiKey), placeholder_detected: isPlaceholder(apiKey, "HINDSIGHT_API_KEY"), required: false },
     HINDSIGHT_BANK_ID: { present: !isMissing(bankId) && !isPlaceholder(bankId, "HINDSIGHT_BANK_ID"), missing: isMissing(bankId), placeholder_detected: isPlaceholder(bankId, "HINDSIGHT_BANK_ID") },
   };
 }
@@ -64,7 +66,8 @@ async function hindsightFetch(
       const res = await fetch(`${cfg.baseUrl}${path}`, {
         ...init,
         headers: {
-          Authorization: `Bearer ${cfg.apiKey}`,
+          // Only send auth when a key is configured; local OSS deployments run unauthenticated.
+          ...(cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}` } : {}),
           "Content-Type": "application/json",
           ...(init.headers ?? {}),
         },

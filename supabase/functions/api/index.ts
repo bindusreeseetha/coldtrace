@@ -687,7 +687,7 @@ Deno.serve(async (req: Request) => {
           diagnostics: diag,
           message: allPresent
             ? `Hindsight variables exist but could not be used: ${malformed}; memory runs on local retained records in demo mode.`
-            : "HINDSIGHT_BASE_URL, HINDSIGHT_API_KEY and HINDSIGHT_BANK_ID are not fully configured; memory runs on local retained records in demo mode.",
+            : "HINDSIGHT_BASE_URL and HINDSIGHT_BANK_ID are required (HINDSIGHT_API_KEY is optional for self-hosted OSS); memory runs on local retained records in demo mode.",
         });
       }
       const { cfg: live, error, stats } = await liveHindsight();
