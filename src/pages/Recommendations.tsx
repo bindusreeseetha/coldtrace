@@ -2,7 +2,8 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   Sparkles, CheckCircle2, XCircle, ClipboardList, History, ThumbsUp, ThumbsDown, Search, FlaskConical,
 } from 'lucide-react';
-import { recommendationsApi } from '@/services/api';
+import { recommendationsApi, memoryApi } from '@/services/api';
+import type { MemoryStatus } from '@/services/api';
 import type { Recommendation } from '@/types';
 import {
   Card, ConfirmDialog, ErrorState, LoadingState, PageHeader, SectionTitle, StatusBadge, Toast, Spinner,
@@ -19,6 +20,7 @@ const STATUS_CARDS = [
 
 export function Recommendations() {
   const [recs, setRecs] = useState<Recommendation[]>([]);
+  const [memoryStatus, setMemoryStatus] = useState<MemoryStatus['status']>('configuration_required');
   const [selected, setSelected] = useState<Recommendation | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<unknown>(null);
@@ -30,8 +32,12 @@ export function Recommendations() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const data = await recommendationsApi.list();
+      const [data, memStatus] = await Promise.all([
+        recommendationsApi.list(),
+        memoryApi.status().catch(() => null),
+      ]);
       setRecs(data);
+      if (memStatus) setMemoryStatus(memStatus.status);
       setError(null);
       if (selected) {
         const fresh = data.find((r) => r.id === selected.id);
@@ -165,8 +171,12 @@ export function Recommendations() {
                 </h3>
                 <p className="rounded-lg p-3 text-sm" style={{ backgroundColor: 'var(--bg)' }}>
                   {selected.historical_experience
-                    ? `${selected.historical_experience.successful ?? 0} previously successful and ${selected.historical_experience.failed ?? 0} failed intervention(s) retrieved from retained memory (DEMO MODE).`
-                    : 'No historical experience attached.'}
+                    ? selected.historical_experience.source === 'hindsight'
+                      ? `${selected.historical_experience.successful ?? 0} previously successful and ${selected.historical_experience.failed ?? 0} failed intervention(s) recalled from the live Hindsight memory bank.`
+                      : memoryStatus === 'connected'
+                        ? `${selected.historical_experience.successful ?? 0} previously successful and ${selected.historical_experience.failed ?? 0} failed intervention(s) recalled from Hindsight memory.`
+                        : `${selected.historical_experience.successful ?? 0} previously successful and ${selected.historical_experience.failed ?? 0} failed intervention(s) retrieved from this system's own retained records${memoryStatus === 'unavailable' ? ' (Hindsight currently unreachable)' : ' (demo mode — Hindsight not configured)'}.`
+                    : 'No historical experience was recalled for this incident; the recommendation is based on general investigative steps, not fabricated memory.'}
                 </p>
               </section>
 

@@ -118,6 +118,145 @@ Deno.serve(async (req: Request) => {
         }));
     }
 
+    // Retain a verified maintenance outcome to memory. Only a verified_successful record WITH
+    // verification readings qualifies — human approval alone never triggers retention.
+    // Dedup: one retention per incident; a previous 'unavailable' attempt may be retried
+    // (Hindsight document_id upsert keeps the live copy duplicate-free).
+    async function retainVerifiedOutcome(incidentId: string): Promise<
+      { ok: true; data: any; message: string } | { ok: false; code: string; message: string; status: number }
+    > {
+      const { data: incident } = await supabase.from("incidents").select("*, equipment(code)").eq("id", incidentId).maybeSingle();
+      if (!incident) return { ok: false, code: "NOT_FOUND", message: "Incident not found", status: 404 };
+      const { data: maintRecords } = await supabase.from("maintenance_records").select("*").eq("incident_id", incidentId).order("performed_at", { ascending: false });
+      const verified = (maintRecords ?? []).find((m: any) => m.status === "verified_successful");
+      if (!verified) {
+        return { ok: false, code: "INVALID_STATE", message: "Retention requires a verified successful maintenance outcome; approval alone is not sufficient.", status: 409 };
+      }
+      if (!verified.verification_readings) {
+        return { ok: false, code: "INVALID_STATE", message: "Verification readings are missing; the outcome cannot be treated as verified.", status: 409 };
+      }
+      const { data: existing } = await supabase
+        .from("memory_events")
+        .select("id, hindsight_status, hindsight_reference")
+        .eq("event_type", "retain")
+        .eq("incident_id", incidentId)
+        .order("created_at", { ascending: false })
+        .limit(1);
+      if (existing && existing.length > 0 && existing[0].hindsight_status !== "unavailable") {
+        return { ok: true, data: { duplicate: true, memoryEvent: existing[0] }, message: "Experience already retained for this incident; no duplicate created" };
+      }
+      const documentId = `coldtrace-incident-${incident.code}`;
+      const mapped = agentWarningType[incident.anomaly_type];
+      const experience: HistoricalExperience = {
+        id: incident.code,
+        incidentSummary: incident.description,
+        warningTypes: mapped ? [mapped] : [],
+        intervention: {
+          action: verified.action_performed,
+          outcome: "resolved",
+          notes: verified.notes ?? undefined,
+        },
+        similarity: 1,
+        recordedAt: verified.performed_at ?? new Date().toISOString(),
+      };
+      const { cfg: live } = await liveHindsight();
+      let hindsight_status: "connected" | "demo_mode" | "unavailable";
+      let source: string;
+      let retainError: string | null = null;
+      if (live) {
+        const retained = await hindsightRetain(live, experience, incident.equipment?.code ?? "", documentId);
+        hindsight_status = retained.ok ? "connected" : "unavailable";
+        source = retained.ok ? "hindsight" : "local_only";
+        if (!retained.ok) retainError = retained.error;
+      } else {
+        hindsight_status = hindsightEventStatus(null, getHindsightConfig() !== null);
+        source = "local_retained_records";
+      }
+      const { data, error } = await supabase.from("memory_events").insert({
+        event_type: "retain",
+        incident_id: incidentId,
+        equipment_id: incident.equipment_id,
+        payload: {
+          intervention: verified.action_performed,
+          outcome: "verified_successful",
+          verification_readings: verified.verification_readings,
+          source,
+          error: retainError,
+        },
+        hindsight_status,
+        hindsight_reference: documentId,
+      }).select().single();
+      if (error) throw error;
+      await logAudit("system", "memory_retain", "memory_events", data.id, { hindsight: hindsight_status === "connected", source });
+      const message = hindsight_status === "connected"
+        ? "Experience retained to Hindsight"
+        : hindsight_status === "unavailable"
+          ? "Hindsight retain failed; experience recorded locally with unavailable status"
+          : "Experience retained to local demo memory (Hindsight not connected)";
+      return { ok: true, data, message };
+    }
+
+    // Recall for one incident: real Hindsight recall when connected, otherwise our own
+    // retained records (demo memory). Every attempt is recorded in memory_events.
+    async function recallForIncident(incidentId: string): Promise<{ memories: any[]; mode: string; error: string | null }> {
+      const { data: incident } = await supabase.from("incidents").select("*, equipment(code)").eq("id", incidentId).maybeSingle();
+      if (!incident) return { memories: [], mode: "unavailable", error: "Incident not found" };
+      const mapped = agentWarningType[incident.anomaly_type];
+      const warningTypes = mapped ? [mapped] : [];
+      const { cfg: live } = await liveHindsight();
+      let recallFailure: string | null = null;
+      if (live && warningTypes.length > 0) {
+        const recalled = await hindsightRecall(live, { warningTypes, equipmentCode: incident.equipment?.code ?? undefined }, 5);
+        if (recalled.ok) {
+          await supabase.from("memory_events").insert({
+            event_type: "recall",
+            incident_id: incidentId,
+            equipment_id: incident.equipment_id,
+            payload: { mode: "connected", retrieved: recalled.experiences.length, source: "hindsight" },
+            hindsight_status: "connected",
+            hindsight_reference: live.bankId,
+          });
+          return { memories: recalled.experiences, mode: "connected", error: null };
+        }
+        recallFailure = recalled.error;
+      }
+      const mode = recallFailure ? "unavailable" : hindsightEventStatus(null, getHindsightConfig() !== null);
+      const { data: events } = await supabase
+        .from("memory_events")
+        .select("*, incidents(code, description, suspected_cause, severity, anomaly_type), maintenance_records(action_performed, technician, status, outcome, notes, performed_at)")
+        .eq("event_type", "retain");
+      const relevant = (events ?? []).filter((e: any) => e.equipment_id === incident.equipment_id || e.incidents?.anomaly_type === incident.anomaly_type);
+      await supabase.from("memory_events").insert({
+        event_type: "recall",
+        incident_id: incidentId,
+        equipment_id: incident.equipment_id,
+        payload: { mode, retrieved: relevant.length, source: "local_retained_records", error: recallFailure },
+        hindsight_status: mode,
+      });
+      return { memories: relevant, mode, error: recallFailure };
+    }
+
+    // Local (demo) reflection: compares current trigger readings with retained outcomes.
+    async function buildLocalReflection(incident: any): Promise<{ reflection: Record<string, unknown>; relevant: any[] }> {
+      const { data: events } = await supabase
+        .from("memory_events")
+        .select("*, incidents(code, description, anomaly_type), maintenance_records(action_performed, technician, status, outcome, notes, verification_readings)")
+        .eq("event_type", "retain");
+      const relevant = (events ?? []).filter((e: any) => e.equipment_id === incident.equipment_id || e.incidents?.anomaly_type === incident.anomaly_type);
+      const successful = relevant.filter((e: any) => e.maintenance_records?.status === "verified_successful");
+      const failed = relevant.filter((e: any) => e.maintenance_records?.status === "failed");
+      const reflection: Record<string, unknown> = {
+        current_evidence: incident.trigger_readings,
+        historical_successes: successful.map((e: any) => ({ incident: e.incidents?.code, action: e.maintenance_records?.action_performed, outcome: e.maintenance_records?.outcome })),
+        historical_failures: failed.map((e: any) => ({ incident: e.incidents?.code, action: e.maintenance_records?.action_performed, outcome: e.maintenance_records?.outcome })),
+        differences: "Historical readings and current trigger readings are recorded side by side for human comparison. No fabricated similarity score is generated.",
+        missing_evidence: relevant.length === 0 ? ["No retained memory for this equipment or anomaly type", "No prior intervention outcome to compare against"] : [],
+        uncertainty: failed.length > 0 ? "A previous intervention failed for this pattern; root cause was not fully addressed by the earlier action." : "Confidence limited by available historical sample size.",
+        source: "local_retained_records",
+      };
+      return { reflection, relevant };
+    }
+
     // ---------- routes ----------
     if (method === "GET" && path === "/equipment") {
       const { data, error } = await supabase.from("equipment").select("*, facilities(code, name)").order("code");
@@ -507,69 +646,121 @@ Deno.serve(async (req: Request) => {
     }
 
     // ---------- memory ----------
-    if (method === "POST" && path === "/memory/retain") {
-      const body = await req.json();
-      const { incident_id, payload } = body;
-      if (!incident_id) return fail("VALIDATION_ERROR", "incident_id is required");
-      const { data, error } = await supabase.from("memory_events").insert({
-        event_type: "retain",
-        incident_id,
-        equipment_id: payload?.equipment_id ?? null,
-        payload: payload ?? {},
-        hindsight_status: "demo_mode",
-        hindsight_reference: `local-retention-${Date.now()}`,
-      }).select().single();
-      if (error) throw error;
-      await logAudit("system", "memory_retain", "memory_events", data.id);
-      return ok(data, "Experience retained to memory (demo mode)");
+    if (method === "GET" && path === "/memory/status") {
+      const cfg = getHindsightConfig();
+      if (!cfg) {
+        return ok({
+          configured: false,
+          status: "configuration_required",
+          mode: "DEMO_MODE",
+          message: "HINDSIGHT_BASE_URL, HINDSIGHT_API_KEY and HINDSIGHT_BANK_ID are not configured; memory runs on local retained records in demo mode.",
+        });
+      }
+      const { cfg: live, error, stats } = await liveHindsight();
+      if (live) {
+        return ok({
+          configured: true,
+          status: "connected",
+          mode: "LIVE",
+          bankId: live.bankId,
+          stats: stats ?? null,
+          lastCheckedAt: new Date().toISOString(),
+        });
+      }
+      return ok({
+        configured: true,
+        status: "unavailable",
+        mode: "DISCONNECTED",
+        bankId: cfg.bankId,
+        error: error ?? "Hindsight service could not be reached",
+        lastCheckedAt: new Date().toISOString(),
+      });
     }
 
+    if (method === "GET" && path === "/memory/history") {
+      const limit = Math.min(Number(url.searchParams.get("limit") ?? 50), 200);
+      const { data, error } = await supabase
+        .from("memory_events")
+        .select("*, incidents(code, description, anomaly_type), maintenance_records(action_performed, technician, status, outcome, notes, performed_at)")
+        .order("created_at", { ascending: false })
+        .limit(limit);
+      if (error) throw error;
+      return ok(data);
+    }
+
+    if (method === "POST" && path === "/memory/retain") {
+      const body = await req.json();
+      const { incident_id } = body;
+      if (!incident_id) return fail("VALIDATION_ERROR", "incident_id is required");
+      const result = await retainVerifiedOutcome(incident_id);
+      if (!result.ok) return fail(result.code, result.message, result.status);
+      return ok(result.data, result.message);
+    }
+
+    if (method === "POST" && path === "/memory/recall") {
+      const body = await req.json();
+      const { incident_id } = body;
+      if (!incident_id) return fail("VALIDATION_ERROR", "incident_id is required");
+      const result = await recallForIncident(incident_id);
+      if (result.error === "Incident not found") return fail("NOT_FOUND", "Incident not found", 404);
+      return ok(
+        { memories: result.memories, mode: result.mode, error: result.error },
+        `Retrieved ${result.memories.length} relevant memory record(s) (mode: ${result.mode})`,
+      );
+    }
+
+    // Legacy alias kept for the existing frontend contract; same logic as /memory/recall.
     if (method === "POST" && path === "/memory/search") {
       const body = await req.json();
       const { incident_id } = body;
       if (!incident_id) return fail("VALIDATION_ERROR", "incident_id is required");
-      const { data: incident } = await supabase.from("incidents").select("*, equipment(code, name), facilities(code, name)").eq("id", incident_id).maybeSingle();
-      if (!incident) return fail("NOT_FOUND", "Incident not found", 404);
-      const { data: events } = await supabase
-        .from("memory_events")
-        .select("*, incidents(code, description, suspected_cause, severity, anomaly_type), maintenance_records(action_performed, technician, status, outcome, notes, performed_at)")
-        .eq("event_type", "retain");
-      // Filter to retain events for the same equipment or same anomaly type
-      const relevant = (events ?? []).filter((e: any) => e.equipment_id === incident.equipment_id || e.incidents?.anomaly_type === incident.anomaly_type);
-      const { error: meErr } = await supabase.from("memory_events").insert({
-        event_type: "recall",
-        incident_id,
-        equipment_id: incident.equipment_id,
-        payload: { retrieved: relevant.length },
-        hindsight_status: "demo_mode",
-      });
-      if (meErr) throw meErr;
-      return ok({ incident, memories: relevant, mode: "DEMO_MODE" }, `Retrieved ${relevant.length} relevant memory record(s)`);
+      const result = await recallForIncident(incident_id);
+      if (result.error === "Incident not found") return fail("NOT_FOUND", "Incident not found", 404);
+      return ok(
+        { memories: result.memories, mode: result.mode, error: result.error },
+        `Retrieved ${result.memories.length} relevant memory record(s) (mode: ${result.mode})`,
+      );
     }
 
     if (method === "POST" && path === "/memory/reflect") {
       const body = await req.json();
       const { incident_id } = body;
       if (!incident_id) return fail("VALIDATION_ERROR", "incident_id is required");
-      const { data: incident } = await supabase.from("incidents").select("*, equipment(*)").eq("id", incident_id).maybeSingle();
+      const { data: incident } = await supabase.from("incidents").select("*, equipment(code, name)").eq("id", incident_id).maybeSingle();
       if (!incident) return fail("NOT_FOUND", "Incident not found", 404);
-      const { data: events } = await supabase
-        .from("memory_events")
-        .select("*, incidents(code, description, anomaly_type), maintenance_records(action_performed, technician, status, outcome, notes, verification_readings)")
-        .eq("event_type", "retain");
-      const relevant = (events ?? []).filter((e: any) => e.equipment_id === incident.equipment_id || e.incidents?.anomaly_type === incident.anomaly_type);
-      const successful = relevant.filter((e: any) => e.maintenance_records?.status === "verified_successful");
-      const failed = relevant.filter((e: any) => e.maintenance_records?.status === "failed");
-      const reflection = {
-        current_evidence: incident.trigger_readings,
-        historical_successes: successful.map((e: any) => ({ incident: e.incidents?.code, action: e.maintenance_records?.action_performed, outcome: e.maintenance_records?.outcome })),
-        historical_failures: failed.map((e: any) => ({ incident: e.incidents?.code, action: e.maintenance_records?.action_performed, outcome: e.maintenance_records?.outcome })),
-        differences: "Historical readings and current trigger readings are recorded side by side for human comparison. No fabricated similarity score is generated.",
-        missing_evidence: relevant.length === 0 ? ["No retained memory for this equipment or anomaly type", "No prior intervention outcome to compare against"] : [],
-        uncertainty: failed.length > 0 ? "A previous intervention failed for this pattern; root cause was not fully addressed by the earlier action." : "Confidence limited by available historical sample size.",
-      };
-      await supabase.from("memory_events").insert({ event_type: "reflect", incident_id, equipment_id: incident.equipment_id, payload: reflection as any, hindsight_status: "demo_mode" });
-      return ok({ incident, reflection, memories: relevant }, "Reflection completed");
+      const local = await buildLocalReflection(incident);
+      const { cfg: live } = await liveHindsight();
+      let reflection = local.reflection;
+      let status: "connected" | "demo_mode" | "unavailable" = hindsightEventStatus(null, getHindsightConfig() !== null);
+      if (live) {
+        const refl = await hindsightReflect(
+          live,
+          `Incident ${incident.code} on equipment ${incident.equipment?.code ?? "unknown"}: ${incident.description}. Anomaly type: ${incident.anomaly_type}.`,
+        );
+        if (refl.ok) {
+          reflection = {
+            summary: refl.text,
+            evidence: refl.evidence,
+            historical_successes: local.reflection.historical_successes,
+            historical_failures: local.reflection.historical_failures,
+            current_evidence: incident.trigger_readings,
+            source: "hindsight",
+          };
+          status = "connected";
+        } else {
+          reflection = { ...local.reflection, error: refl.error };
+          status = "unavailable";
+        }
+      }
+      await supabase.from("memory_events").insert({
+        event_type: "reflect",
+        incident_id,
+        equipment_id: incident.equipment_id,
+        payload: reflection,
+        hindsight_status: status,
+        hindsight_reference: status === "connected" && live ? live.bankId : null,
+      });
+      return ok({ incident, reflection, memories: local.relevant }, "Reflection completed");
     }
 
     // ---------- recommendations ----------
@@ -714,15 +905,14 @@ Deno.serve(async (req: Request) => {
           if (status === "verified_successful") {
             await supabase.from("incidents").update({ status: "resolved", resolved_at: new Date().toISOString() }).eq("id", record.incident_id);
             await supabase.from("equipment").update({ status: "normal" }).eq("id", record.equipment_id);
-            // Memory retention only after verified outcome
-            await supabase.from("memory_events").insert({
-              event_type: "retain",
-              incident_id: record.incident_id,
-              equipment_id: record.equipment_id,
-              payload: { intervention: data.action_performed, outcome: "verified_successful", verification_readings },
-              hindsight_status: "demo_mode",
-              hindsight_reference: `local-retention-${Date.now()}`,
-            });
+            // Memory retention only after verified outcome; a Hindsight failure must not break the outcome update.
+            try {
+              await retainVerifiedOutcome(record.incident_id);
+            } catch (retainErr) {
+              await logAudit("system", "memory_retain_error", "memory_events", undefined, {
+                error: retainErr instanceof Error ? retainErr.message : "unknown retention error",
+              });
+            }
           }
         }
       }

@@ -79,7 +79,7 @@ export interface Recommendation {
   recommended_action: string;
   reasoning: string;
   current_evidence: Record<string, number | string> | null;
-  historical_experience: { retrieved?: number; successful?: number; failed?: number } | null;
+  historical_experience: { retrieved?: number; successful?: number; failed?: number; source?: string } | null;
   risk_assessment: string | null;
   status: RecommendationStatus;
   created_at: string;

@@ -37,14 +37,29 @@ export const incidentsApi = {
   updateStatus: (id: string, status: IncidentStatus) => api.patch<Incident>(`/incidents/${id}`, { status }),
 };
 
+export interface MemoryStatus {
+  configured: boolean;
+  status: 'connected' | 'configuration_required' | 'unavailable';
+  mode: 'LIVE' | 'DEMO_MODE' | 'DISCONNECTED';
+  bankId?: string;
+  message?: string;
+  error?: string;
+  stats?: Record<string, unknown> | null;
+  lastCheckedAt?: string;
+}
+
 export const memoryApi = {
-  retain: (incidentId: string, payload: Record<string, unknown>) =>
-    api.post<MemoryEvent>('/memory/retain', { incident_id: incidentId, payload }),
+  status: () => api.get<MemoryStatus>('/memory/status'),
+  retain: (incidentId: string, payload: Record<string, unknown> = {}) =>
+    api.post<MemoryEvent & { duplicate?: boolean }>('/memory/retain', { incident_id: incidentId, payload }),
+  recall: (incidentId: string) =>
+    api.post<{ memories: MemoryEvent[]; mode: string; error: string | null }>('/memory/recall', { incident_id: incidentId }),
+  // Legacy alias kept for older callers; identical to recall.
   search: (incidentId: string) =>
     api.post<{ incident: Incident; memories: MemoryEvent[]; mode: string }>('/memory/search', { incident_id: incidentId }),
   reflect: (incidentId: string) =>
     api.post<{ incident: Incident; reflection: Record<string, unknown>; memories: MemoryEvent[] }>('/memory/reflect', { incident_id: incidentId }),
-  listEvents: () => api.get<MemoryEvent[]>('/memory-events'),
+  history: (limit = 50) => api.get<MemoryEvent[]>(`/memory/history?limit=${limit}`),
 };
 
 export const recommendationsApi = {
