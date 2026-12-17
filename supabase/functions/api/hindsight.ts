@@ -171,7 +171,10 @@ export async function hindsightRetain(
         ],
       }),
     });
-    if (!res.ok) return { ok: false, error: `Retain failed (${res.status})` };
+    if (!res.ok) {
+      const detail = (await res.text().catch(() => "")).slice(0, 300);
+      return { ok: false, error: `Retain failed (${res.status})${detail ? `: ${detail}` : ""}` };
+    }
     return { ok: true, documentId };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : "Retain failed" };
@@ -260,7 +263,10 @@ export async function hindsightRecall(
         tags_match: "any",
       }),
     });
-    if (!res.ok) return { ok: false, error: `Recall failed (${res.status})` };
+    if (!res.ok) {
+      const detail = (await res.text().catch(() => "")).slice(0, 300);
+      return { ok: false, error: `Recall failed (${res.status})${detail ? `: ${detail}` : ""}` };
+    }
     const body = (await res.json()) as { results?: RecallResult[] };
     const experiences = (body.results ?? [])
       .map(parseExperience)
@@ -297,7 +303,10 @@ export async function hindsightReflect(
         include: { facts: {} },
       }),
     });
-    if (!res.ok) return { ok: false, error: `Reflect failed (${res.status})` };
+    if (!res.ok) {
+      const detail = (await res.text().catch(() => "")).slice(0, 300);
+      return { ok: false, error: `Reflect failed (${res.status})${detail ? `: ${detail}` : ""}` };
+    }
     const body = (await res.json()) as {
       text: string;
       based_on?: { memories?: Array<{ id: string; text: string; type: string }> };

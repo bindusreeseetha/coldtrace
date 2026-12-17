@@ -172,9 +172,11 @@ Deno.serve(async (req: Request) => {
         .eq("incident_id", incidentId)
         .order("created_at", { ascending: false })
         .limit(1);
-      if (existing && existing.length > 0 && existing[0].hindsight_status !== "unavailable") {
+      if (existing && existing.length > 0 && existing[0].hindsight_status === "connected") {
         return { ok: true, data: { duplicate: true, memoryEvent: existing[0] }, message: "Experience already retained for this incident; no duplicate created" };
       }
+      // Prior attempts with demo_mode/unavailable status never reached Hindsight, so a live
+      // retry is required; the document_id upsert keeps the live copy duplicate-free.
       const documentId = `coldtrace-incident-${incident.code}`;
       const mapped = agentWarningType[incident.anomaly_type];
       const experience: HistoricalExperience = {
