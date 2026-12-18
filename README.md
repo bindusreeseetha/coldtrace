@@ -1,6 +1,17 @@
 # COLDTRACE
 ### Remembering Failures. Preventing the Next.
 
+## About
+
+**Description:**  
+Experience-based cold-storage monitoring and failure prevention using AI, simulated telemetry, and Hindsight memory.
+
+**Website:**  
+[https://bindusreeseetha-cold-mjtp.bolt.host](https://bindusreeseetha-cold-mjtp.bolt.host)
+
+**Topics:**  
+`coldtrace`, `hindsight`, `ai-agents`, `cold-storage`, `predictive-maintenance`, `react`, `typescript`, `industrial-ai`
+
 **An Experience-Based Cold-Storage Failure Prevention Intelligence Platform**
 
 
