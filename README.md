@@ -3,9 +3,6 @@
 
 **An Experience-Based Cold-Storage Failure Prevention Intelligence Platform**
 
-<p align="center">
-  <strong>Hack with Hyderabad 4.0</strong> · <strong>Software Engineering</strong> · <strong>AI / Intelligent Systems</strong>
-</p>
 
 ---
 
