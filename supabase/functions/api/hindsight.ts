@@ -10,7 +10,11 @@ import type { HistoricalExperience, WarningType } from "./agent/types.ts";
 
 export type HindsightMode = "connected" | "configuration_required" | "unavailable";
 
-const TIMEOUT_MS = 8000;
+// Health/stats/recall are fast; retain and reflect run LLM extraction/reasoning on the
+// self-hosted server (measured 80s+ on first retain with a local Ollama model), so they
+// need a long limit. The free trycloudflare tunnel drops connections at ~100s regardless.
+const FAST_TIMEOUT_MS = 15_000;
+const LLM_TIMEOUT_MS = 95_000;
 
 export interface HindsightConfig {
   baseUrl: string;
@@ -59,25 +63,18 @@ async function hindsightFetch(
   cfg: HindsightConfig,
   path: string,
   init: RequestInit = {},
-  retries = 1,
+  timeoutMs = FAST_TIMEOUT_MS,
 ): Promise<Response> {
-  for (let attempt = 0; ; attempt++) {
-    try {
-      const res = await fetch(`${cfg.baseUrl}${path}`, {
-        ...init,
-        headers: {
-          // Only send auth when a key is configured; local OSS deployments run unauthenticated.
-          ...(cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}` } : {}),
-          "Content-Type": "application/json",
-          ...(init.headers ?? {}),
-        },
-        signal: AbortSignal.timeout(TIMEOUT_MS),
-      });
-      return res;
-    } catch (err) {
-      if (attempt >= retries) throw err;
-    }
-  }
+  return await fetch(`${cfg.baseUrl}${path}`, {
+    ...init,
+    headers: {
+      // Only send auth when a key is configured; local OSS deployments run unauthenticated.
+      ...(cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}` } : {}),
+      "Content-Type": "application/json",
+      ...(init.headers ?? {}),
+    },
+    signal: AbortSignal.timeout(timeoutMs),
+  });
 }
 
 interface BankStats {
@@ -94,11 +91,10 @@ export async function checkHindsightConnection(
     if (!health.ok) return { ok: false, error: `Health check failed (${health.status})` };
     let statsRes = await hindsightFetch(cfg, `/v1/default/banks/${cfg.bankId}/stats`);
     if (statsRes.status === 404) {
-      // First contact with this bank: create it, then re-check.
-      const create = await hindsightFetch(cfg, "/v1/default/banks", {
-        method: "POST",
+      // First contact with this bank: create it (PUT is the correct verb), then re-check.
+      const create = await hindsightFetch(cfg, `/v1/default/banks/${cfg.bankId}`, {
+        method: "PUT",
         body: JSON.stringify({
-          bank_id: cfg.bankId,
           name: "COLDTRACE",
           reflect_mission:
             "You assist cold-chain maintenance operators by comparing current equipment incidents against verified historical interventions.",
@@ -173,7 +169,8 @@ export async function hindsightRetain(
           },
         ],
       }),
-    });
+      // Retain runs LLM fact extraction server-side; keep under the tunnel's ~100s cap.
+    }, LLM_TIMEOUT_MS);
     if (!res.ok) {
       const detail = (await res.text().catch(() => "")).slice(0, 300);
       return { ok: false, error: `Retain failed (${res.status})${detail ? `: ${detail}` : ""}` };
@@ -265,7 +262,7 @@ export async function hindsightRecall(
         tags: ["coldtrace"],
         tags_match: "any",
       }),
-    });
+    }, LLM_TIMEOUT_MS);
     if (!res.ok) {
       const detail = (await res.text().catch(() => "")).slice(0, 300);
       return { ok: false, error: `Recall failed (${res.status})${detail ? `: ${detail}` : ""}` };
@@ -302,10 +299,10 @@ export async function hindsightReflect(
           `${query}\nCompare this incident against retained verified interventions. ` +
           `State clearly which past interventions succeeded or failed and why, and flag any uncertainty. Never invent incidents.`,
         budget: "low",
-        max_tokens: 1024,
+        max_tokens: 512,
         include: { facts: {} },
       }),
-    });
+    }, LLM_TIMEOUT_MS);
     if (!res.ok) {
       const detail = (await res.text().catch(() => "")).slice(0, 300);
       return { ok: false, error: `Reflect failed (${res.status})${detail ? `: ${detail}` : ""}` };
